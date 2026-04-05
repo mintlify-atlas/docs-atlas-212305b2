@@ -1,0 +1,152 @@
+---
+title: 'Materialized views'
+description: 'How RisingWave uses materialized views to deliver continuously refreshed, low-latency query results over streaming data.'
+keywords: ['materialized view', 'incremental computation', 'streaming SQL', 'mv on mv', 'consistency']
+---
+
+A **materialized view** (MV) in RisingWave is a named query whose results are persisted and automatically kept up to date as the underlying data changes. Unlike a standard SQL view, which re-executes its query on every access, a RisingWave materialized view is refreshed **incrementally** by the streaming engine—only the changed rows are recomputed, not the full dataset.
+
+## How RisingWave materialized views differ from traditional databases
+
+<CardGroup cols={2}>
+  <Card title="Traditional databases" icon="database">
+    Materialized views must be refreshed explicitly (e.g., `REFRESH MATERIALIZED VIEW`). Between refreshes, results are stale. Full re-computation on every refresh.
+  </Card>
+  <Card title="RisingWave" icon="bolt">
+    Materialized views refresh automatically and continuously. The streaming engine applies incremental deltas, so results reflect real-time data with end-to-end freshness under 100 ms.
+  </Card>
+</CardGroup>
+
+The incremental approach is possible because RisingWave's streaming engine implements the **change propagation framework**: when a base table receives an insert, update, or delete, the engine computes only the affected change (a delta) and propagates it through the operator pipeline to the materialized view.
+
+## Creating a materialized view
+
+Use `CREATE MATERIALIZED VIEW` followed by any valid `SELECT` statement.
+
+```sql
+CREATE MATERIALIZED VIEW order_summary AS
+SELECT
+    customer_id,
+    COUNT(*)          AS total_orders,
+    SUM(amount)       AS total_amount,
+    MAX(order_time)   AS last_order_time
+FROM orders
+GROUP BY customer_id;
+```
+
+The statement returns immediately. RisingWave builds the streaming pipeline in the background and begins incrementally maintaining the view as new rows arrive in `orders`.
+
+### Filtering and joining
+
+```sql
+-- Materialized view over a filtered stream
+CREATE MATERIALIZED VIEW active_sessions AS
+SELECT user_id, session_start, page_count
+FROM sessions
+WHERE status = 'active';
+
+-- Materialized view joining two tables
+CREATE MATERIALIZED VIEW enriched_events AS
+SELECT e.event_id, e.event_type, u.username, e.occurred_at
+FROM events e
+JOIN users u ON e.user_id = u.id;
+```
+
+### Windowed aggregations
+
+```sql
+-- Tumbling 5-minute window over a Kafka-sourced table
+CREATE MATERIALIZED VIEW clicks_per_window AS
+SELECT
+    window_start,
+    window_end,
+    page_id,
+    COUNT(*) AS click_count
+FROM TUMBLE(click_events, event_time, INTERVAL '5' MINUTE)
+GROUP BY window_start, window_end, page_id;
+```
+
+## Materialized views on top of materialized views
+
+RisingWave supports creating a materialized view whose source is another materialized view. This lets you decompose complex pipelines into reusable layers.
+
+```sql
+-- Layer 1: filter deleted rows
+CREATE TABLE orders (order_id INT, amount DECIMAL, deleted BOOLEAN);
+
+CREATE MATERIALIZED VIEW live_orders AS
+SELECT order_id, amount
+FROM orders
+WHERE deleted = false;
+
+-- Layer 2: aggregate over the filtered view
+CREATE MATERIALIZED VIEW daily_revenue AS
+SELECT SUM(amount) AS revenue FROM live_orders;
+
+-- Layer 3: count over the same filtered view
+CREATE MATERIALIZED VIEW live_order_count AS
+SELECT COUNT(*) AS order_count FROM live_orders;
+```
+
+<Note>
+Circular dependencies between materialized views are not allowed. RisingWave enforces this at `CREATE MATERIALIZED VIEW` time.
+</Note>
+
+Internally, a **Broadcast** dispatcher in the streaming graph forwards each message from `live_orders` to both `daily_revenue` and `live_order_count`. When a new MV is created on top of an existing one, a **Chain** operator first replays a historical snapshot of the base MV and then seamlessly switches to the live change stream.
+
+A base materialized view cannot be dropped while other materialized views depend on it. Drop dependent views first.
+
+```sql
+-- Must drop dependents first
+DROP MATERIALIZED VIEW daily_revenue;
+DROP MATERIALIZED VIEW live_order_count;
+DROP MATERIALIZED VIEW live_orders;
+```
+
+## Querying a materialized view
+
+Materialized views expose a standard table interface. Query them with any `SELECT` statement, including joins, aggregations, and subqueries.
+
+```sql
+-- Point lookup
+SELECT revenue FROM daily_revenue;
+
+-- Join two materialized views
+SELECT s.customer_id, s.total_amount, c.credit_limit
+FROM order_summary s
+JOIN customer_limits c ON s.customer_id = c.customer_id
+WHERE s.total_amount > c.credit_limit;
+```
+
+Queries against materialized views are served by the **batch engine**, which reads a consistent snapshot from the state store. The p99 query latency is typically 10–20 ms.
+
+## Dropping a materialized view
+
+```sql
+DROP MATERIALIZED VIEW order_summary;
+```
+
+If other objects (materialized views, sinks, or indexes) depend on the view, the statement fails. Use `DROP MATERIALIZED VIEW ... CASCADE` to drop the view and all dependents.
+
+```sql
+DROP MATERIALIZED VIEW live_orders CASCADE;
+```
+
+## Consistency guarantees
+
+RisingWave provides **consistent snapshot reads** on materialized views. The guarantees are:
+
+1. **Consistency.** Every query returns a result that is consistent with some snapshot at timestamp *t′ ≤ t*, where *t* is the wall-clock time at query start. The snapshot is never a partial state—it always reflects a complete checkpoint epoch.
+2. **Monotonicity.** Later queries never return results from an earlier snapshot. If query Q1 is issued before Q2, the snapshot seen by Q2 is at least as recent as Q1's.
+
+<Info>
+RisingWave does **not** guarantee read-after-write consistency by default. A write is visible only after it has been committed to storage through the checkpoint mechanism. Use the `FLUSH` command to ensure recently written data is visible before querying.
+</Info>
+
+```sql
+INSERT INTO orders VALUES (42, 99.99, false);
+FLUSH;  -- wait for data to propagate through the pipeline
+SELECT * FROM daily_revenue;
+```
+
+Checkpoints occur periodically (controlled by `barrier_interval_ms`). Each barrier epoch represents a globally consistent cut across all streaming operators, so the snapshot you read always corresponds to a point at which all upstream sources were fully processed up to that moment.

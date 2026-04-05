@@ -1,0 +1,110 @@
+{
+  "projectType": "data-platform",
+  "projectName": "RisingWave",
+  "projectDescription": "A distributed streaming database that offers a PostgreSQL-compatible interface for real-time stream processing, materialized views, and Iceberg-native data management.",
+  "theme": "aspen",
+  "primaryColor": "#0c1e2f",
+  "lightColor": "#848c8e",
+  "darkColor": "#d9dedf",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/materialized-views",
+              "concepts/streaming-engine",
+              "concepts/state-store",
+              "concepts/iceberg-integration"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deploy/docker-compose",
+              "deploy/kubernetes",
+              "deploy/configuration"
+            ]
+          },
+          {
+            "group": "Connectors",
+            "pages": [
+              "connectors/sources",
+              "connectors/sinks",
+              "connectors/cdc"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/monitoring",
+              "operations/scaling",
+              "operations/telemetry"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Developer Guide",
+        "groups": [
+          {
+            "group": "Contributing",
+            "pages": [
+              "dev/intro",
+              "dev/build-and-run",
+              "dev/testing"
+            ]
+          },
+          {
+            "group": "Internals",
+            "pages": [
+              "dev/streaming-internals",
+              "dev/state-store-internals",
+              "dev/connector-development"
+            ]
+          },
+          {
+            "group": "Design Reference",
+            "pages": [
+              "dev/design/checkpoint",
+              "dev/design/data-model",
+              "dev/design/meta-service"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "PostgreSQL-compatible SQL interface for stream processing",
+    "Materialized views with sub-100ms end-to-end data freshness",
+    "Apache Iceberg native integration for open lakehouse architecture",
+    "S3-based cloud-native storage (Hummock) with elastic scaling",
+    "50+ connectors for sources and sinks (Kafka, MySQL, Postgres CDC, etc.)",
+    "Distributed streaming engine with barrier-based checkpointing",
+    "Python DataFrame API in addition to SQL",
+    "Built-in compaction and table maintenance for Iceberg tables"
+  ],
+  "publicApiSurface": [
+    "CREATE MATERIALIZED VIEW",
+    "CREATE SOURCE (Kafka, Kinesis, Pulsar, Postgres CDC, MySQL CDC, etc.)",
+    "CREATE SINK (BigQuery, Iceberg, Kafka, ClickHouse, Elasticsearch, etc.)",
+    "CREATE TABLE (with Iceberg integration)",
+    "PostgreSQL wire protocol (port 4566)",
+    "RisingWave Python SDK (risingwave Python package)",
+    "RiseDev CLI (./risedev d, ./risedev p, ./risedev slt)",
+    "Hummock state store API (ingest_batch, get, scan)",
+    "Meta gRPC service (DDL, cluster management, catalog)",
+    "Grafana metrics dashboard"
+  ]
+}

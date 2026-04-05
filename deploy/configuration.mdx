@@ -1,0 +1,498 @@
+---
+title: Configuration
+description: Configure RisingWave using risingwave.toml, environment variables, and risedev.yml profiles.
+---
+
+RisingWave is configured through a TOML file (`risingwave.toml`) that is passed to each node at startup, supplemented by command-line flags and environment variables. The full set of configurable options lives in `src/config/example.toml` in the source repository.
+
+## Configuration file location
+
+Each RisingWave node accepts a `--config-path` flag that points to a TOML file:
+
+```bash
+risingwave meta-node --config-path /etc/risingwave/risingwave.toml
+risingwave compute-node --config-path /etc/risingwave/risingwave.toml
+risingwave frontend-node --config-path /etc/risingwave/risingwave.toml
+risingwave compactor-node --config-path /etc/risingwave/risingwave.toml
+```
+
+In the Docker Compose setup, the file at `docker/risingwave.toml` is mounted into every container at `/risingwave.toml`. The file is empty by default—RisingWave uses compiled-in defaults for every omitted setting.
+
+The reference file with all available options and their defaults is at:
+
+```text
+src/config/example.toml
+```
+
+## Configuration sections
+
+### `[server]`
+
+Global settings shared by all node types.
+
+```toml
+[server]
+# Interval (ms) for worker heartbeats sent to the meta node.
+heartbeat_interval_ms = 1000
+
+# Default gRPC connection pool size for inter-node communication.
+connection_pool_size = 16
+
+# Metrics verbosity. Options: "Disabled", "Critical", "Info", "Debug".
+metrics_level = "Info"
+
+# Whether to send anonymous usage telemetry to RisingWave Labs.
+# Set to false or use ENABLE_TELEMETRY=false to opt out.
+telemetry_enabled = true
+
+[server.heap_profiling]
+# Automatically dump heap profiles when memory usage exceeds threshold.
+enable_auto = true
+threshold_auto = 0.9
+dir = "./"
+```
+
+### `[meta]`
+
+Settings for the meta node, which manages cluster topology, compaction scheduling, and Hummock version checkpointing.
+
+```toml
+[meta]
+# SST objects younger than this (seconds) are not deleted by GC.
+min_sst_retention_time_sec = 21600        # 6 hours
+
+# How often the meta node checkpoints Hummock version (seconds).
+hummock_version_checkpoint_interval_sec = 30
+
+# How often vacuum runs to clean stale metadata and objects (seconds).
+vacuum_interval_sec = 30
+
+# Maximum allowed heartbeat interval from workers (seconds).
+max_heartbeat_interval_secs = 60
+
+# Whether to skip recovery on meta startup (for testing only).
+disable_recovery = false
+
+# Default parallelism for streaming jobs.
+# "Full" = one actor per available CPU core. Or set an explicit number.
+default_parallelism = "Full"
+
+# How long to retain time travel data (used by SELECT ... FOR SYSTEM_TIME AS OF).
+# Configured in the [system] section as time_travel_retention_ms.
+```
+
+### `[streaming]`
+
+Settings for the streaming compute engine running inside compute nodes.
+
+```toml
+[streaming]
+# Max number of barriers in-flight across the streaming DAG.
+in_flight_barrier_nums = 10000
+
+# Number of tokio worker threads for streaming actors.
+# Empty string = tokio default (number of CPU cores).
+actor_runtime_worker_threads_num = ""
+
+# Enable async stack traces for debugging with risectl.
+# Options: "Off", "On", "Verbose", "ReleaseVerbose".
+async_stack_trace = "ReleaseVerbose"
+
+[streaming.developer]
+# Maximum chunk size (rows) produced by a streaming executor at once.
+chunk_size = 256
+
+# Memory thresholds for the streaming memory controller.
+# When usage exceeds threshold_aggressive, eviction rate is highest.
+memory_controller_threshold_stable = 0.72
+memory_controller_threshold_graceful = 0.81
+memory_controller_threshold_aggressive = 0.9
+```
+
+### `[batch]`
+
+Settings for batch query execution on compute nodes.
+
+```toml
+[batch]
+# Timeout for a single batch query (seconds).
+statement_timeout_in_sec = 3600
+
+# Maximum number of concurrent batch queries across all frontend nodes.
+max_batch_queries_per_frontend_node = ""   # empty = unlimited
+
+# Whether batch spill-to-disk is allowed when memory is constrained.
+enable_spill = true
+
+# SQL option keywords that are redacted in the query log.
+redact_sql_option_keywords = ["credential", "key", "password", "private", "secret", "token"]
+```
+
+### `[storage]`
+
+Settings for the Hummock storage engine (SST management, shared buffer, cache).
+
+```toml
+[storage]
+# Number of threads for shared buffer compaction.
+share_buffer_compaction_worker_threads_number = 4
+
+# Ratio at which shared buffer flushes to object storage.
+shared_buffer_flush_ratio = 0.8
+
+# Whether write-write conflict detection is enabled.
+write_conflict_detection_enabled = true
+
+# Max number of concurrent compaction tasks.
+max_concurrent_compaction_task_number = 16
+
+# Maximum number of recent Hummock versions to cache in memory.
+max_cached_recent_versions_number = 60
+
+[storage.cache]
+# Block cache capacity (MB). When empty, determined automatically from available memory.
+block_cache_capacity_mb = ""
+
+# Meta cache capacity (MB). When empty, determined automatically from available memory.
+meta_cache_capacity_mb = ""
+```
+
+### `[storage.object_store]`
+
+Controls how RisingWave communicates with object storage (S3, GCS, Azure Blob, MinIO).
+
+```toml
+[storage.object_store]
+# Part size for multipart uploads (bytes). Default: 16 MiB.
+upload_part_size = 16777216
+
+# Max concurrent upload operations.
+opendal_upload_concurrency = 256
+
+[storage.object_store.retry]
+# Retry configuration for object storage operations.
+req_backoff_interval_ms = 1000
+req_backoff_max_delay_ms = 10000
+req_backoff_factor = 2
+
+# Timeout and retry counts per operation type.
+upload_attempt_timeout_ms = 8000
+upload_retry_attempts = 3
+
+read_attempt_timeout_ms = 8000
+read_retry_attempts = 3
+
+streaming_upload_attempt_timeout_ms = 5000
+streaming_upload_retry_attempts = 3
+
+[storage.object_store.s3]
+# TCP keepalive for S3 connections (ms).
+keepalive_ms = 600000
+
+# Socket receive buffer size for S3 (bytes).
+recv_buffer_size = 2097152
+
+# Disable Nagle's algorithm for lower latency.
+nodelay = true
+```
+
+### `[system]`
+
+Cluster-wide settings stored in the meta node. These apply globally and can also be changed at runtime with `ALTER SYSTEM SET`.
+
+```toml
+[system]
+# Interval between periodic barriers (ms). Lower values reduce latency.
+barrier_interval_ms = 1000
+
+# A checkpoint is written every N barriers.
+checkpoint_frequency = 1
+
+# Target SST file size (MB).
+sstable_size_mb = 256
+
+# SST block size (KB).
+block_size_kb = 64
+
+# Bloom filter false positive rate.
+bloom_false_positive = 0.001
+
+# State store URL (set at startup via --state-store flag, not usually in toml).
+state_store = ""
+
+# Max concurrent streaming jobs being created simultaneously.
+max_concurrent_creating_streaming_jobs = 1
+
+# Time travel data retention (ms). Default: 10 minutes.
+time_travel_retention_ms = 600000
+
+# Enterprise license key.
+license_key = ""
+```
+
+### `[frontend]`
+
+Settings for the frontend (SQL parser, planner, and query scheduler) node.
+
+```toml
+[frontend]
+# Total memory limit for running queries on one frontend node (bytes). Default: 1 GiB.
+max_total_query_size_bytes = 1073741824
+
+# A query smaller than this is never rejected due to memory constraints (bytes).
+min_single_query_size_bytes = 1048576
+
+# A query larger than this is always rejected (bytes). Default: 1 GiB.
+max_single_query_size_bytes = 1073741824
+
+# Host-based authentication (pg_hba.conf equivalent).
+[[frontend.hba_config.entries]]
+connection_type = "Local"
+databases = ["all"]
+users = ["all"]
+auth_method = "trust"
+
+[[frontend.hba_config.entries]]
+connection_type = "Host"
+databases = ["all"]
+users = ["all"]
+addresses = ["0.0.0.0/0"]
+auth_method = "password"
+```
+
+### `[udf]`
+
+Controls which embedded user-defined function runtimes are available.
+
+```toml
+[udf]
+# Allow Python UDFs executed in an embedded interpreter.
+enable_embedded_python_udf = false
+
+# Allow JavaScript UDFs (enabled by default).
+enable_embedded_javascript_udf = true
+
+# Allow WebAssembly UDFs (enabled by default).
+enable_embedded_wasm_udf = true
+```
+
+## Environment variables for common settings
+
+Several configuration values can be set via environment variables without modifying `risingwave.toml`.
+
+| Environment variable | Affects | Description |
+|---|---|---|
+| `ENABLE_TELEMETRY` | All nodes | Set to `false` to opt out of anonymous telemetry |
+| `RW_TELEMETRY_TYPE` | All nodes | Source label reported with telemetry (default `docker-compose`) |
+| `RW_LICENSE_KEY` | Meta node | Enterprise license key |
+| `RW_SECRET_STORE_PRIVATE_KEY_HEX` | Frontend node | 32-byte hex key for secret store encryption |
+| `AWS_REGION` | All nodes | AWS region for S3 state store |
+| `AWS_ACCESS_KEY_ID` | All nodes | AWS access key for S3 |
+| `AWS_SECRET_ACCESS_KEY` | All nodes | AWS secret key for S3 |
+| `RW_S3_ENDPOINT` | All nodes | Custom S3-compatible endpoint URL |
+| `GOOGLE_APPLICATION_CREDENTIALS` | All nodes | Base64-encoded GCS service account JSON |
+| `AZBLOB_ENDPOINT` | All nodes | Azure Blob Storage endpoint |
+| `AZBLOB_ACCOUNT_NAME` | All nodes | Azure storage account name |
+| `AZBLOB_ACCOUNT_KEY` | All nodes | Azure storage account key |
+| `RUST_BACKTRACE` | All nodes | Set to `1` for full Rust stack traces in logs |
+
+## Telemetry opt-out
+
+RisingWave sends anonymous usage telemetry by default. The data includes cluster size, feature usage, and error rates—no query data or user data is included.
+
+To disable telemetry, set the environment variable before starting the cluster:
+
+```bash
+export ENABLE_TELEMETRY=false
+docker compose up -d
+```
+
+Or in `risingwave.toml`:
+
+```toml
+[server]
+telemetry_enabled = false
+```
+
+## risedev.yml profiles (development)
+
+`risedev.yml` in the repository root defines named profiles used by the `risedev` development tool (`./risedev d <profile>`). These are not used in Docker Compose or Kubernetes deployments, but are relevant for contributors running RisingWave from source.
+
+Each profile specifies which services to start and how to configure them. Common profiles:
+
+<Tabs>
+  <Tab title="default">
+    Starts one meta node, one compute node, and one frontend. Uses in-memory meta storage. No object storage—state is stored locally.
+
+    ```yaml
+    profile:
+      default:
+        steps:
+          - use: meta-node
+          - use: compute-node
+          - use: frontend
+    ```
+
+    ```bash
+    ./risedev d           # uses 'default' profile
+    ./risedev psql -c "SELECT version();"
+    ```
+  </Tab>
+
+  <Tab title="full">
+    Starts a complete cluster with MinIO, PostgreSQL (meta backend), Prometheus, Grafana, Kafka, and a dedicated compactor. Closest to a production topology for local testing.
+
+    ```yaml
+    profile:
+      full:
+        steps:
+          - use: minio
+          - use: postgres
+            port: 8432
+            user: postgres
+            database: metadata
+          - use: meta-node
+            meta-backend: postgres
+          - use: compute-node
+          - use: frontend
+          - use: compactor
+          - use: prometheus
+          - use: grafana
+          - use: kafka
+            persist-data: true
+    ```
+
+    ```bash
+    ./risedev d full
+    ```
+  </Tab>
+
+  <Tab title="ci-3cn-1fe">
+    Three compute nodes and one frontend, used in CI for parallelism tests. Config overrides come from `src/config/ci.toml`.
+
+    ```yaml
+    profile:
+      ci-3cn-1fe:
+        config-path: src/config/ci.toml
+        steps:
+          - use: minio
+          - use: meta-node
+          - use: compute-node
+            port: 5687
+            exporter-port: 1222
+          - use: compute-node
+            port: 5688
+            exporter-port: 1223
+          - use: compute-node
+            port: 5689
+            exporter-port: 1224
+          - use: frontend
+          - use: compactor
+    ```
+
+    ```bash
+    ./risedev d ci-3cn-1fe
+    ```
+  </Tab>
+
+  <Tab title="multiple-resource-groups">
+    Four compute nodes spread across resource groups `rg1`, `rg2`, and `default`. Used for testing workload isolation.
+
+    ```yaml
+    profile:
+      multiple-resource-groups:
+        steps:
+          - use: minio
+          - use: meta-node
+          - use: compactor
+          - use: compute-node
+            port: 5687
+            resource-group: "rg1"
+          - use: compute-node
+            port: 5688
+            resource-group: "rg2"
+          - use: compute-node
+            port: 5689
+          - use: frontend
+    ```
+  </Tab>
+</Tabs>
+
+### risedev template defaults
+
+The `template` section of `risedev.yml` lists default values for every service. Key defaults:
+
+| Service | Default port | Default memory |
+|---|---|---|
+| `meta-node` | `5690` (gRPC), `5691` (dashboard), `1250` (metrics) | — |
+| `compute-node` | `5688` (gRPC), `1222` (metrics) | 8 GiB (`total-memory-bytes: 8589934592`) |
+| `frontend` | `4566` (SQL), `2222` (metrics), `6786` (health check) | — |
+| `compactor` | `6660` (HTTP), `1260` (metrics) | — |
+| `minio` | `9301` (S3 API), `9400` (console) | — |
+| `prometheus` | `9500` | — |
+| `grafana` | `3001` | — |
+| `kafka` | `29092` | — |
+| `postgres` | `8432` | — |
+
+A `config-path` at the profile level applies a custom TOML file for that profile:
+
+```yaml
+profile:
+  my-custom-profile:
+    config-path: src/config/example.toml
+    steps:
+      - use: minio
+      - use: meta-node
+      - use: compute-node
+      - use: frontend
+      - use: compactor
+```
+
+## Important settings reference
+
+### Memory limits
+
+These must be tuned together. The container memory limit must be larger than the sum of all component memory budgets.
+
+| Flag / Config | Scope | Description |
+|---|---|---|
+| `--total-memory-bytes` | Compute node | Total memory budget for the compute process |
+| `--memory-manager-target-bytes` | Compute node | Target at which the memory manager starts evicting; should be slightly above `total-memory-bytes` |
+| `--frontend-total-memory-bytes` | Frontend node | Total memory budget for the frontend process |
+| `--compactor-total-memory-bytes` | Compactor node | Total memory budget for the compactor process |
+
+### Parallelism
+
+| Flag / Config | Scope | Default | Description |
+|---|---|---|---|
+| `--parallelism` (compute node flag) | Compute node | `4` (risedev default) | Number of streaming parallelism units on this node |
+| `meta.default_parallelism` | Meta (toml) | `"Full"` | Default parallelism for new streaming jobs |
+| `meta.parallelism_control_batch_size` | Meta (toml) | `10` | How many streaming jobs are rescaled per adaptive scaling round |
+
+### Object storage
+
+| Flag / Config | Scope | Description |
+|---|---|---|
+| `--state-store` | Meta node | State store URL, e.g. `hummock+s3://my-bucket` or `hummock+minio://user:pass@host:port/bucket` |
+| `--data-directory` | Meta node | Directory prefix inside the object storage bucket (e.g. `hummock_001`) |
+| `storage.object_store.upload_part_size` | toml | Multipart upload part size in bytes (default 16 MiB) |
+| `storage.object_store.opendal_upload_concurrency` | toml | Max parallel upload operations (default 256) |
+
+### Checkpointing and barriers
+
+| Config | Section | Default | Description |
+|---|---|---|---|
+| `barrier_interval_ms` | `[system]` | `1000` | How often the meta node emits a barrier (milliseconds); lower values reduce end-to-end latency |
+| `checkpoint_frequency` | `[system]` | `1` | A checkpoint is written every N barriers |
+| `in_flight_barrier_nums` | `[streaming]` | `10000` | Maximum barriers in-flight across the streaming DAG |
+
+<Note>
+Settings in the `[system]` section can be changed at runtime without restarting the cluster:
+
+```sql
+ALTER SYSTEM SET barrier_interval_ms = 500;
+ALTER SYSTEM SET checkpoint_frequency = 2;
+```
+
+Changes take effect immediately without cluster restart.
+</Note>

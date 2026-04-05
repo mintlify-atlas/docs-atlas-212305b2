@@ -1,0 +1,267 @@
+---
+title: 'Streaming engine internals'
+description: 'A contributor-level deep-dive into the RisingWave streaming engine: actors, executors, fragmentation, barrier injection, checkpointing, and fault recovery.'
+keywords: ['streaming', 'actors', 'executors', 'barriers', 'checkpoint', 'fragmentation', 'dispatcher', 'merger']
+---
+
+The RisingWave streaming engine maintains materialized views incrementally by routing data changes through a graph of concurrent actors. This document covers the internal design for contributors who need to understand, modify, or extend the engine.
+
+## Core design principles
+
+<CardGroup cols={3}>
+  <Card title="Actor model" icon="diagram-project">
+    Actors are the minimal schedulable unit. Each actor runs an infinite loop in the tokio async runtime, reacting to data and control messages.
+  </Card>
+  <Card title="Shared cloud storage" icon="cloud">
+    All actor state is stored in Hummock, backed by S3-compatible object storage. This enables computational elasticity and cheap infinite capacity.
+  </Card>
+  <Card title="Everything is a table" icon="table">
+    Every internal state is both a logical table and a streaming state, managed by the catalog and updated with consistency guarantees.
+  </Card>
+</CardGroup>
+
+## Actors, executors, and dispatchers
+
+### Actors
+
+Actors are the minimal schedulable unit in RisingWave. There is no parallelism _inside_ a single actor. Each actor consists of up to three parts:
+
+```text
+[Upstream actors]
+      │
+      ▼
+  ┌──────────────┐
+  │   Merger     │  (optional) — merges multiple upstream channels; aligns barriers
+  ├──────────────┤
+  │  Executor 1  │  ─┐
+  ├──────────────┤   │  chain of executors (e.g. Filter → HashAgg → Materialize)
+  │  Executor N  │  ─┘
+  ├──────────────┤
+  │  Dispatcher  │  (optional) — routes output to downstream actors
+  └──────────────┘
+      │
+      ▼
+[Downstream actors]
+```
+
+**Merger** (optional): Merges messages arriving from multiple upstream actors into a single ordered channel. Crucially, the merger is responsible for _aligning barriers_—it waits until a barrier has arrived from every upstream actor before emitting it downstream. This alignment is the core mechanism that guarantees consistent snapshots.
+
+**Executor chain**: Each executor is a basic computational unit that responds to incoming messages and produces output atomically. A chain of executors implements the relational operators for one fragment (e.g., `Filter → Project → HashAgg`).
+
+**Dispatcher** (optional): Forwards output messages to one or more downstream actors according to a routing strategy:
+
+| Strategy | Description |
+|---|---|
+| `Hash` | Routes rows to actors by hashing one or more key columns. Used for shuffle joins and hash aggregations. |
+| `Broadcast` | Sends every message to all downstream actors. |
+| `Simple` (round-robin) | Distributes messages in round-robin order. |
+| `NoShuffle` | Passes messages to the single downstream actor without reordering. |
+
+**Message transport**: Two local actors on the same compute node exchange messages via in-process tokio channels. Actors on different compute nodes exchange messages through the exchange service, which issues gRPC streaming RPCs.
+
+### Executors
+
+Executors are the basic computational units. Each executor corresponds to one relational operator. The change propagation framework (described below) composes executors into a correct pipeline.
+
+Every executor processes a `StreamMessage`, which is one of three variants (defined in `proto/stream_plan.proto`):
+
+```protobuf
+message StreamMessage {
+  oneof stream_message {
+    data.StreamChunk stream_chunk = 1;  // a batch of row changes
+    Barrier barrier = 2;                // a checkpoint/control signal
+    Watermark watermark = 3;            // a watermark for time-based windows
+  }
+}
+```
+
+A `StreamChunk` carries a batch of row operations. Each row has an operation tag (`Insert`, `Delete`, `UpdateDelete`, `UpdateInsert`) stored in the `ops` column alongside the data columns.
+
+## Change propagation framework
+
+The algorithmic foundation is the traditional **change propagation** (delta) framework:
+
+1. A source table receives an insert, update, or delete.
+2. The change is encoded as a `StreamChunk` and sent downstream.
+3. Each executor receives the chunk, computes the local _delta_ (the change to its output given the change to its input), and propagates the delta to its parent executor.
+4. This continues until the materialized view executor at the root applies the delta to persistent storage.
+
+By guaranteeing the correctness of each individual executor in isolation, the framework composes arbitrarily complex SQL queries correctly. The materialized view always reflects a consistent snapshot once a checkpoint completes.
+
+## Building a stream plan from `CREATE MATERIALIZED VIEW`
+
+When a user issues `CREATE MATERIALIZED VIEW`, the following sequence occurs at the frontend node:
+
+<Steps>
+  <Step title="SQL parsing and logical planning">
+    The SQL is parsed and converted into a logical query plan using RisingWave's planner. This produces a tree of logical relational operators (`LogicalFilter`, `LogicalJoin`, `LogicalAgg`, etc.).
+  </Step>
+  <Step title="Stream plan construction">
+    The streaming planner at the frontend converts the logical plan into a **stream plan**—a logical dataflow graph where each node is a streaming operator (`StreamFilter`, `StreamHashJoin`, `StreamHashAgg`, `StreamMaterialize`, etc.). This plan encodes how data changes propagate through the operators.
+  </Step>
+  <Step title="Plan serialization and RPC to meta">
+    The frontend sends the stream plan to the meta service via a DDL RPC call. The meta service takes over coordination from here.
+  </Step>
+</Steps>
+
+## Fragmentation: from stream plan to fragments
+
+The **stream fragmenter** inside the meta service breaks the logical stream plan into **stream fragments**.
+
+A fragment is a contiguous sub-graph of the stream plan that can be parallelized independently. The fragmenter inserts `Exchange` operators at fragment boundaries. Each `Exchange` corresponds to a network shuffle between fragments.
+
+```text
+Stream plan:
+  StreamMaterialize
+    └─ StreamHashAgg (group by user_id)
+         └─ StreamFilter (amount > 100)
+              └─ StreamTableScan
+
+After fragmentation:
+  Fragment A (singleton):
+    StreamMaterialize
+
+  Fragment B (hash-partitioned by user_id, parallelism=N):
+    StreamHashAgg
+      └─ StreamFilter
+           └─ [Exchange receiver]
+
+  Fragment C (parallelism=N, one per source shard):
+    StreamTableScan
+      └─ [Exchange sender]
+```
+
+Each fragment has a `FragmentDistributionType` (defined in `proto/meta.proto`):
+- `SINGLE`: Only one actor is created (singleton fragment).
+- `HASH`: Multiple actors are created, each handling a subset of virtual nodes (vnodes). The number of actors equals the fragment's parallelism.
+
+Fragment metadata is persisted in `TableFragments` in the meta store, keyed by the streaming job's table ID.
+
+## Scheduling fragments on compute nodes
+
+After fragmentation, the meta service **schedules** each fragment by assigning actors to compute node worker slots:
+
+<Steps>
+  <Step title="Determine actor count">
+    For `HASH` fragments, the actor count is determined by the configured parallelism (see `streaming_parallelism` session variable). For `SINGLE` fragments, exactly one actor is created.
+  </Step>
+  <Step title="Assign actors to worker slots">
+    The meta service distributes actors across available compute node worker slots. The assignment is stored in `ActorStatus` within `TableFragments`.
+  </Step>
+  <Step title="Build actor graphs on compute nodes">
+    The meta service sends `BuildActorInfo` RPCs to each compute node. Each compute node constructs the executor chain for each assigned actor and wires up dispatchers and mergers.
+  </Step>
+  <Step title="Notify actors to start">
+    Once all compute nodes have built their actors, the meta service broadcasts a start signal. Actors begin polling their input channels.
+  </Step>
+</Steps>
+
+## Barrier injection and collection
+
+Barriers are the fundamental control mechanism for checkpointing, consistency, and configuration changes. A barrier carries an epoch number and an optional mutation.
+
+```protobuf
+// proto/stream_plan.proto
+message Barrier {
+  enum BarrierKind {
+    BARRIER_KIND_INITIAL    = 1;   // first barrier after startup or recovery
+    BARRIER_KIND_BARRIER    = 2;   // normal barrier; flush local state
+    BARRIER_KIND_CHECKPOINT = 3;   // checkpoint barrier; sync to shared storage
+  }
+
+  data.Epoch epoch    = 1;
+  BarrierMutation mutation = 3;  // optional: add actors, stop actors, update splits, etc.
+  BarrierKind kind    = 9;
+}
+```
+
+The `BarrierMutation` is a `oneof` that can carry mutations such as `AddMutation` (create new actors for a new MV), `StopMutation` (drop actors), `UpdateMutation` (rescale dispatchers), `SourceChangeSplitMutation` (reassign Kafka partitions), and others.
+
+**Injection**: The meta service's `BarrierManager` periodically (every `barrier_interval_ms`) injects a new barrier by broadcasting it to all source actors.
+
+**Propagation through fan-out**: When a dispatcher receives a barrier, it copies the barrier to every downstream actor.
+
+**Alignment at fan-in**: When a merger receives barriers from multiple upstream actors, it buffers data messages from faster upstreams and waits until a barrier has arrived from _all_ upstreams before forwarding the barrier downstream. This is the Chandy-Lamport snapshot rule applied to streaming.
+
+**Collection**: Every actor reports completion (barrier has been processed, local state flushed to the shared buffer) back up the chain. The meta service's `BarrierManager` waits until it has received confirmation from all actors. Once all confirmations arrive, the epoch is considered complete.
+
+## Checkpointing procedure
+
+<Steps>
+  <Step title="Meta service injects checkpoint barrier">
+    The `BarrierManager` on the meta service broadcasts a barrier with `kind = BARRIER_KIND_CHECKPOINT` to all source actors.
+  </Step>
+  <Step title="Barrier propagates through the stream graph">
+    The barrier flows through every executor. Non-stateful executors forward it immediately. Stateful executors (e.g., `HashAggExecutor`, `HashJoinExecutor`) flush their in-memory state as a write batch to the Hummock shared buffer before forwarding the barrier.
+  </Step>
+  <Step title="Shared buffer accumulates write batches">
+    All write batches for the epoch land in each compute node's Hummock shared buffer. This stage is synchronous within the epoch but the actual upload to S3 is asynchronous.
+  </Step>
+  <Step title="Compute node uploads SSTs to S3">
+    After confirming the barrier has passed all local actors, each compute node's Hummock client batches all writes for the epoch, generates one or more SSTable (SST) files, and uploads them to S3. Batching significantly reduces the number of L0 SST files compared to per-executor uploads.
+  </Step>
+  <Step title="Compute node reports completion to meta">
+    Each compute node sends a finish signal to the meta service once its SSTs are uploaded.
+  </Step>
+  <Step title="Meta service commits the epoch">
+    After receiving finish signals from all compute nodes, the meta service instructs the Hummock manager to commit the epoch: the `max_committed_epoch` in the current version advances, making the new data visible for batch queries.
+  </Step>
+</Steps>
+
+<Note>
+Epoch numbers in RisingWave are generated as machine time combined with a serial number. You cannot use simple arithmetic like `epoch - 1` to find the previous epoch; always consult the epoch fields carried in barrier messages.
+</Note>
+
+## Fault recovery procedure
+
+When the meta service detects the failure of a compute node or detects that an in-progress checkpoint has not completed, it triggers a global recovery:
+
+<Steps>
+  <Step title="Halt barrier injection">
+    The `BarrierManager` stops injecting new barriers and waits for any in-flight checkpoint to time out.
+  </Step>
+  <Step title="Identify the last consistent checkpoint">
+    The meta service reads the last committed `max_committed_epoch` from the Hummock manager. This epoch is the recovery point.
+  </Step>
+  <Step title="Rebuild the streaming pipeline">
+    The meta service re-schedules all fragments (potentially to different compute nodes if some nodes have failed) and re-sends `BuildActorInfo` RPCs to reconstruct the actor graph.
+  </Step>
+  <Step title="Restore executor state from the checkpoint">
+    Each stateful executor reads its state from Hummock at the recovery epoch. Because checkpoint data was uploaded to S3, the state is accessible from any compute node regardless of which node originally wrote it.
+  </Step>
+  <Step title="Resume barrier injection">
+    Once all compute nodes confirm their actors are ready, the `BarrierManager` injects a `BARRIER_KIND_INITIAL` barrier to synchronize the system to the new epoch and resumes normal operation.
+  </Step>
+</Steps>
+
+<Warning>
+Recovery performs a global rollback to the last consistent checkpoint. Any data processed after the last committed epoch is replayed from the source. Ensure your sources (e.g., Kafka) retain enough data to support replay for the expected recovery window.
+</Warning>
+
+## Parallelism and virtual nodes
+
+RisingWave partitions state using **virtual nodes** (vnodes). Each `HASH` fragment is assigned up to 256 vnodes (the default `streaming_max_parallelism`). Actors in the fragment collectively own all vnodes; the vnode count per actor changes when the fragment is rescaled.
+
+The vnode assignment determines which actor handles which subset of keys. Dispatchers use consistent hashing to route rows to the correct actor based on the distribution key.
+
+```sql
+-- Set parallelism for all new streaming jobs
+SET streaming_parallelism = 8;
+
+-- Cap sources and tables at 4 actors (the default)
+-- streaming_parallelism_strategy_for_source defaults to BOUNDED(4)
+
+-- Use 50% of cluster capacity for materialized views
+SET streaming_parallelism_strategy_for_materialized_view = 'RATIO(0.5)';
+```
+
+## Source files
+
+| Component | Location |
+|---|---|
+| Streaming executor traits | `src/stream/src/executor/` |
+| Actor runtime | `src/stream/src/task/` |
+| Barrier manager | `src/meta/src/barrier/` |
+| Stream fragmenter | `src/meta/src/stream/fragmenter/` |
+| Stream plan protobuf | `proto/stream_plan.proto` |
+| Meta service protobuf | `proto/meta.proto` |

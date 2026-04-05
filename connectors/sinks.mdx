@@ -1,0 +1,533 @@
+---
+title: 'Streaming sinks'
+description: 'Write results from RisingWave materialized views and tables to external systems using CREATE SINK.'
+keywords: ['sink', 'kafka', 'iceberg', 'postgres', 'mysql', 'clickhouse', 'elasticsearch', 'bigquery', 's3']
+---
+
+A sink delivers data from a RisingWave materialized view or table to an external system. RisingWave supports two delivery modes:
+
+- **Append-only**: emits every new row as an insert. Suitable for systems that do not support updates.
+- **Upsert**: emits inserts and updates keyed by a primary key. Requires a primary key in both the source view and the sink target.
+
+<CardGroup cols={3}>
+  <Card title="Iceberg" icon="table" href="#iceberg">
+    Open table format for analytics
+  </Card>
+  <Card title="Kafka" icon="rotate" href="#kafka">
+    Stream results to Kafka topics
+  </Card>
+  <Card title="PostgreSQL" icon="database" href="#postgresql">
+    JDBC-based upsert sink
+  </Card>
+  <Card title="MySQL" icon="database" href="#mysql">
+    JDBC-based upsert sink
+  </Card>
+  <Card title="ClickHouse" icon="chart-bar" href="#clickhouse">
+    Analytical database sink
+  </Card>
+  <Card title="Elasticsearch" icon="search" href="#elasticsearch">
+    Full-text search index sink
+  </Card>
+</CardGroup>
+
+## CREATE SINK syntax
+
+```sql
+CREATE SINK sink_name
+FROM { materialized_view_name | table_name }
+WITH (
+    connector = '<connector_name>',
+    type      = '<append-only | upsert>',
+    <option_key> = '<option_value>',
+    ...
+)
+[ FORMAT <format> ENCODE <encoding> [ (<encode_option> = '<value>', ...) ] ];
+```
+
+<Note>
+The `type` option controls append-only vs upsert semantics. For upsert mode you must also specify `primary_key`.
+</Note>
+
+---
+
+## Sink decouple mode
+
+By default, RisingWave sinks are **coupled** to the checkpoint cycle. To decouple a sink (commit data to the target independently of internal checkpoints), set:
+
+```sql
+SET sink_decouple = true;
+```
+
+Decoupled sinks improve throughput and reduce latency to the external system. Some connectors (Iceberg, ClickHouse, StarRocks) use `commit_checkpoint_interval` to control how often they flush to the target:
+
+```sql
+-- Commit every 10 checkpoints (default for most decoupled sinks)
+CREATE SINK my_sink FROM my_mv WITH (
+    connector                  = 'iceberg',
+    type                       = 'append-only',
+    commit_checkpoint_interval = 10,
+    ...
+);
+```
+
+## Delivery guarantees
+
+| Mode | Guarantee | Notes |
+|------|-----------|-------|
+| Coupled sink | At-least-once | Failures may produce duplicate rows |
+| Decoupled sink (Iceberg) | Exactly-once by default | Controlled by `is_exactly_once = true` |
+| Decoupled sink (others) | At-least-once | Idempotent targets achieve effective exactly-once |
+
+---
+
+## Iceberg
+
+Write data to Apache Iceberg tables. Supports both storage-based catalogs (S3, GCS, Azure) and external catalogs (REST, Glue, JDBC).
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'iceberg'` |
+| `type` | `'append-only'` or `'upsert'` |
+| `table.name` | Target Iceberg table name. When `database.name` is set, must include schema name |
+
+### Common WITH options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `catalog.type` | — | `'storage'`, `'rest'`, `'glue'`, or `'jdbc'` |
+| `warehouse.path` | — | S3/GCS/Azure path for the Iceberg warehouse (e.g. `s3://bucket/prefix`) |
+| `database.name` | — | Database (namespace) containing the target table |
+| `primary_key` | — | Comma-separated column names for upsert mode |
+| `s3.endpoint` | — | Custom S3-compatible endpoint URL |
+| `s3.access.key` | — | S3 access key ID |
+| `s3.secret.key` | — | S3 secret access key |
+| `s3.region` | — | AWS region |
+| `catalog.uri` | — | REST or JDBC catalog URI |
+| `commit_checkpoint_interval` | `60` | Commit every N checkpoints |
+| `is_exactly_once` | `true` | Enable exactly-once delivery |
+| `create_table_if_not_exists` | `false` | Create the target Iceberg table if it does not exist |
+| `force_append_only` | `false` | Force append-only even when the source has a primary key |
+| `write_mode` | `'merge-on-read'` | Write strategy: `'merge-on-read'` or `'copy-on-write'` |
+| `format_version` | `V2` | Iceberg format version for newly created tables |
+
+### Example: upsert to S3-backed Iceberg table
+
+```sql
+CREATE SINK bhv_iceberg_sink
+FROM bhv_mv
+WITH (
+    connector    = 'iceberg',
+    type         = 'upsert',
+    primary_key  = 'user_id, target_id, event_timestamp',
+    warehouse.path = 's3://hummock001/iceberg-data',
+    s3.endpoint  = 'http://minio-0:9301',
+    s3.access.key = 'hummockadmin',
+    s3.secret.key = 'hummockadmin',
+    s3.region    = 'us-east-1',
+    catalog.type = 'storage',
+    database.name = 'demo',
+    table.name   = 'demo_db.demo_table'
+);
+```
+
+### Example: append-only with REST catalog
+
+```sql
+CREATE SINK events_iceberg_sink
+FROM events_mv
+WITH (
+    connector    = 'iceberg',
+    type         = 'append-only',
+    catalog.type = 'rest',
+    catalog.uri  = 'https://my-rest-catalog.example.com',
+    catalog.token = 'my-bearer-token',
+    warehouse.path = 's3://my-bucket/warehouse',
+    s3.region    = 'us-east-1',
+    database.name = 'analytics',
+    table.name   = 'events'
+);
+```
+
+<Tip>
+Set `create_table_if_not_exists = 'true'` to let RisingWave create the Iceberg table automatically using the schema of the source materialized view.
+</Tip>
+
+---
+
+## Kafka
+
+Write results to a Kafka topic. Supports JSON and Avro encoding, append-only and upsert (Debezium) modes.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'kafka'` |
+| `properties.bootstrap.server` | Comma-separated broker addresses |
+| `topic` | Target Kafka topic |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `primary_key` | Column(s) used as the Kafka message key (required for upsert) |
+| `properties.security.protocol` | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL` |
+| `properties.sasl.mechanism` | SASL mechanism |
+| `properties.sasl.username` | SASL username |
+| `properties.sasl.password` | SASL password |
+| `properties.compression.codec` | Message compression: `none`, `gzip`, `snappy`, `lz4`, `zstd` |
+| `properties.enable.idempotence` | Enable idempotent producer |
+| `properties.message.timeout.ms` | Produce timeout in milliseconds |
+
+### Examples
+
+<Tabs>
+  <Tab title="Append-only JSON">
+    ```sql
+    CREATE SINK page_views_sink
+    FROM page_views_mv
+    WITH (
+        connector                   = 'kafka',
+        properties.bootstrap.server = 'broker1:9092,broker2:9092',
+        topic                       = 'page-views-results'
+    )
+    FORMAT PLAIN ENCODE JSON (
+        force_append_only = 'true'
+    );
+    ```
+  </Tab>
+  <Tab title="Upsert Debezium JSON">
+    ```sql
+    CREATE SINK counts_sink
+    FROM counts
+    WITH (
+        connector                   = 'kafka',
+        properties.bootstrap.server = 'message_queue:29092',
+        topic                       = 'counts',
+        primary_key                 = 'id'
+    )
+    FORMAT DEBEZIUM ENCODE JSON;
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## PostgreSQL
+
+Write to PostgreSQL using the JDBC connector. Supports append-only and upsert modes.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'jdbc'` |
+| `jdbc.url` | JDBC connection URL, e.g. `jdbc:postgresql://host:5432/dbname` |
+| `table.name` | Target table name in PostgreSQL |
+| `type` | `'append-only'` or `'upsert'` |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `user` | Database username |
+| `password` | Database password |
+| `primary_key` | Primary key column(s) for upsert mode |
+| `force_append_only` | Set to `'true'` to force append-only even with a primary key |
+
+### Example
+
+```sql
+CREATE SINK target_count_postgres_sink
+FROM target_count
+WITH (
+    connector  = 'jdbc',
+    jdbc.url   = 'jdbc:postgresql://postgres:5432/mydb',
+    user       = 'myuser',
+    password   = '123456',
+    table.name = 'target_count',
+    type       = 'upsert',
+    primary_key = 'target_id'
+);
+```
+
+---
+
+## MySQL
+
+Write to MySQL using the JDBC connector. Uses the same JDBC connector as PostgreSQL with a different JDBC URL.
+
+### Example
+
+```sql
+CREATE SINK target_count_mysql_sink
+FROM target_count
+WITH (
+    connector  = 'jdbc',
+    jdbc.url   = 'jdbc:mysql://mysql:3306/mydb',
+    user       = 'root',
+    password   = '123456',
+    table.name = 'target_count',
+    type       = 'upsert',
+    primary_key = 'target_id'
+);
+```
+
+<Warning>
+MySQL JDBC sink requires that the target table already exists in MySQL with compatible column types.
+</Warning>
+
+---
+
+## ClickHouse
+
+Write to ClickHouse using the HTTP interface. Supports append-only mode.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'clickhouse'` |
+| `type` | `'append-only'` (upsert requires a ReplacingMergeTree table) |
+| `clickhouse.url` | ClickHouse HTTP endpoint, e.g. `http://host:8123` |
+| `clickhouse.user` | ClickHouse username |
+| `clickhouse.password` | ClickHouse password |
+| `clickhouse.database` | Target database name |
+| `clickhouse.table` | Target table name |
+
+### Optional WITH options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `commit_checkpoint_interval` | `10` | Commit every N checkpoints |
+| `clickhouse.delete.column` | — | Column name used to identify deletes (for soft-delete patterns) |
+
+### Example
+
+```sql
+CREATE SINK bhv_clickhouse_sink
+FROM bhv_mv
+WITH (
+    connector          = 'clickhouse',
+    type               = 'append-only',
+    force_append_only  = 'true',
+    clickhouse.url     = 'http://clickhouse-server:8123',
+    clickhouse.user    = 'default',
+    clickhouse.password = 'default',
+    clickhouse.database = 'default',
+    clickhouse.table   = 'behavior_events'
+);
+```
+
+---
+
+## Elasticsearch
+
+Write to Elasticsearch or OpenSearch. Supports upsert mode with document-level primary keys.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'elasticsearch'` |
+| `url` | Elasticsearch endpoint URL |
+
+### Optional WITH options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `type` | `'upsert'` | Sink type |
+| `index` | — | Target index name. Mutually exclusive with `index_column` |
+| `index_column` | — | Column whose value is used as the dynamic index name |
+| `username` | — | Basic auth username |
+| `password` | — | Basic auth password |
+| `primary_key` | — | Column(s) used as the Elasticsearch document `_id` |
+| `delimiter` | — | Separator when composing a composite `_id` from multiple columns |
+| `routing_column` | — | Column used to compute document routing |
+
+### Example
+
+```sql
+CREATE SINK bhv_es_sink
+FROM bhv_mv
+WITH (
+    connector = 'elasticsearch',
+    type      = 'upsert',
+    index     = 'behavior-events',
+    url       = 'http://elasticsearch:9200',
+    username  = 'elastic',
+    password  = 'risingwave'
+);
+```
+
+---
+
+## BigQuery
+
+Write to Google BigQuery. Credentials can be loaded from a local JSON file or from a file stored in S3.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'bigquery'` |
+| `type` | `'append-only'` |
+| `bigquery.project` | GCP project ID |
+| `bigquery.dataset` | BigQuery dataset name |
+| `bigquery.table` | Target BigQuery table name |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `bigquery.local.path` | Path to a local service account JSON file |
+| `bigquery.s3.path` | S3 path to a service account JSON file |
+| `bigquery.credentials` | Inline service account JSON string |
+| `force_append_only` | Set to `'true'` to force append-only |
+
+### Example
+
+```sql
+CREATE SINK bhv_bigquery_sink
+FROM bhv_mv
+WITH (
+    connector          = 'bigquery',
+    type               = 'append-only',
+    bigquery.local.path = '/credentials/gcp-service-account.json',
+    bigquery.project   = 'my-gcp-project',
+    bigquery.dataset   = 'analytics',
+    bigquery.table     = 'behavior_events',
+    force_append_only  = 'true'
+);
+```
+
+---
+
+## Object storage file sinks
+
+RisingWave can write rolling files to S3, Azure Blob, and GCS. Files are rolled over by row count or time interval.
+
+### Common options for file sinks
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `type` | required | Must be `'append-only'` |
+| `max_row_count` | system default | Maximum rows per file before rolling |
+| `rollover_seconds` | system default | Maximum seconds before rolling to a new file |
+| `path_partition_prefix` | none | Partition prefix strategy: `none`, `day`, or `hour` |
+
+<Tabs>
+  <Tab title="S3">
+    ```sql
+    CREATE SINK s3_sink
+    FROM events_mv
+    WITH (
+        connector              = 's3',
+        type                   = 'append-only',
+        s3.region_name         = 'us-east-1',
+        s3.bucket_name         = 'my-output-bucket',
+        s3.credentials.access  = 'AKIAIOSFODNN7EXAMPLE',
+        s3.credentials.secret  = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+        rollover_seconds       = 3600,
+        path_partition_prefix  = 'day'
+    )
+    FORMAT PLAIN ENCODE JSON;
+    ```
+  </Tab>
+  <Tab title="Azure Blob">
+    ```sql
+    CREATE SINK azblob_sink
+    FROM events_mv
+    WITH (
+        connector                       = 'azblob',
+        type                            = 'append-only',
+        azblob.container_name           = 'output-container',
+        azblob.path                     = 'events/',
+        azblob.endpoint_url             = 'https://myaccount.blob.core.windows.net',
+        azblob.credentials.account_name = 'myaccount',
+        azblob.credentials.account_key  = 'base64encodedkey==',
+        rollover_seconds                = 3600
+    )
+    FORMAT PLAIN ENCODE JSON;
+    ```
+  </Tab>
+  <Tab title="GCS">
+    ```sql
+    CREATE SINK gcs_sink
+    FROM events_mv
+    WITH (
+        connector          = 'gcs',
+        type               = 'append-only',
+        gcs.bucket_name    = 'my-output-bucket',
+        gcs.path           = 'events/',
+        gcs.credential     = 'base64encodedserviceaccountjson==',
+        rollover_seconds   = 3600
+    )
+    FORMAT PLAIN ENCODE JSON;
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Full end-to-end example
+
+This example reads from a MySQL CDC source, builds a materialized view, and sinks the results to both Iceberg and Kafka.
+
+```sql
+-- 1. Create a CDC source
+CREATE TABLE user_behaviors (
+    user_id         VARCHAR,
+    target_id       VARCHAR,
+    event_timestamp VARCHAR,
+    behavior_type   VARCHAR,
+    PRIMARY KEY (user_id, target_id, event_timestamp)
+)
+WITH (
+    connector     = 'mysql-cdc',
+    hostname      = 'mysql',
+    port          = '3306',
+    username      = 'root',
+    password      = '123456',
+    database.name = 'mydb',
+    table.name    = 'user_behaviors',
+    server.id     = '1'
+);
+
+-- 2. Build a materialized view
+CREATE MATERIALIZED VIEW bhv_mv AS
+SELECT
+    user_id,
+    target_id,
+    event_timestamp
+FROM user_behaviors;
+
+-- 3. Sink to Iceberg (upsert, exactly-once)
+CREATE SINK bhv_iceberg_sink
+FROM bhv_mv
+WITH (
+    connector    = 'iceberg',
+    type         = 'upsert',
+    primary_key  = 'user_id, target_id, event_timestamp',
+    warehouse.path = 's3://my-warehouse/iceberg',
+    s3.region    = 'us-east-1',
+    s3.access.key = 'AKIAIOSFODNN7EXAMPLE',
+    s3.secret.key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    catalog.type = 'storage',
+    database.name = 'mydb',
+    table.name   = 'user_behaviors'
+);
+
+-- 4. Sink to Kafka (Debezium JSON for downstream consumers)
+CREATE SINK bhv_kafka_sink
+FROM bhv_mv
+WITH (
+    connector                   = 'kafka',
+    properties.bootstrap.server = 'broker:9092',
+    topic                       = 'user-behavior-changes',
+    primary_key                 = 'user_id'
+)
+FORMAT DEBEZIUM ENCODE JSON;
+```

@@ -1,0 +1,374 @@
+---
+title: 'Connector development'
+description: 'A guide for adding new connectors to RisingWave: setting up external services with RiseDev, writing SLT end-to-end tests with environment variable substitution, and extending the connector framework.'
+keywords: ['connector', 'source', 'sink', 'risedev', 'kafka', 'slt', 'sqllogictest', 'e2e test']
+---
+
+RisingWave supports many connectors (sources and sinks). Developing a new connector requires coordinating external services, test data seeding, and environment-specific configuration. This guide walks through the full development workflow.
+
+## Design principles
+
+Before writing any code, keep these principles in mind:
+
+<CardGroup cols={2}>
+  <Card title="Environment-independent" icon="globe">
+    Tests must run identically on your machine, other developers' machines, and CI. Never hard-code addresses like `localhost:9092`. Let RiseDev inject the correct values via environment variables.
+  </Card>
+  <Card title="Self-contained tests" icon="flask">
+    Each `.slt` test file should contain its own setup, execution, and verification logic. Do not spread test lifecycle steps across separate scripts or files.
+  </Card>
+</CardGroup>
+
+All connector development uses **RiseDev**, RisingWave's all-in-one developer tool, to manage both the RisingWave cluster and external connector services (Kafka, MySQL, PostgreSQL, etc.).
+
+## Setting up the development environment
+
+### Defining a RiseDev profile
+
+RiseDev profiles are defined in `risedev.yml` (or `risedev-profiles.user.yml` for personal overrides). A profile lists the services to start, including both RisingWave components and external connectors.
+
+```yaml
+# risedev.yml
+my-connector-profile:
+  steps:
+    # RisingWave cluster
+    - use: minio
+    - use: sqlite
+    - use: meta-node
+      meta-backend: sqlite
+    - use: compute-node
+    - use: frontend
+    - use: compactor
+    # External connector services
+    - use: kafka
+      address: message_queue
+      port: 29092
+    - use: mysql
+      port: 3306
+      address: mysql
+      user: root
+      password: 123456
+```
+
+Start the cluster with the profile:
+
+```bash
+./risedev d my-connector-profile
+```
+
+This starts the full RisingWave cluster _and_ the listed external services.
+
+For all available config options for each supported service, read the comments in the `template` section of `risedev.yml`.
+
+### User-managed mode
+
+If a service is not yet supported by RiseDev (or is buggy in the current implementation), use `user-managed: true`. You start the service yourself, but RiseDev still reads its config and exposes the correct environment variables to your tests.
+
+```yaml
+- use: kafka
+  user-managed: true
+  address: message_queue
+  port: 29092
+```
+
+This mode is also how CI works: all services are pre-started by `ci/docker-compose.yml`, and each service entry in the CI profile has `user-managed: true`.
+
+## Writing end-to-end SLT tests
+
+End-to-end connector tests are written in [SQLLogicTest](https://github.com/risinglightdb/sqllogictest-rs) (`.slt`) format and live in the `e2e_test/` directory.
+
+Two key features make connector tests work:
+
+### `system ok`: running shell commands
+
+Use `system ok` to run bash commands inline in the test. This lets you create topics, seed test data, and verify external state—all within the same `.slt` file.
+
+```text
+system ok
+rpk topic create my_source -p 4
+
+system ok
+cat << EOF | rpk topic produce my_source -f "%p %v\n" -p 0
+0 {"v1": 1, "v2": "a"}
+1 {"v1": 2, "v2": "b"}
+2 {"v1": 3, "v2": "c"}
+EOF
+
+system ok
+mysql -e "
+    DROP DATABASE IF EXISTS testdb1; CREATE DATABASE testdb1;
+    USE testdb1;
+    CREATE TABLE tt1 (v1 int primary key, v2 timestamp);
+    INSERT INTO tt1 VALUES (1, '2023-10-23 10:00:00');
+"
+```
+
+For complex setup, write a dedicated script (any language) and invoke it from `system ok`. For ad-hoc scripts used by a single test, place the script next to the `.slt` file. For reusable scripts, place them in `e2e_test/commands/`—that directory is added to `PATH` by `risedev slt`, making scripts available as built-in commands.
+
+### `control substitution on`: using environment variables
+
+Enable environment variable substitution to reference service addresses without hard-coding them:
+
+```text
+control substitution on
+
+statement ok
+CREATE SOURCE s0 (v1 int, v2 varchar) WITH (
+  ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+  topic = 'my_source',
+  scan.startup.mode = 'earliest'
+) FORMAT PLAIN ENCODE JSON;
+```
+
+Without `control substitution on`, `${...}` expressions are treated as literal strings.
+
+### Available environment variables
+
+When you run `./risedev d <profile>`, RiseDev writes environment variables to `.risingwave/config/risedev-env`. When you run `./risedev slt`, it loads those variables automatically.
+
+<Tabs>
+  <Tab title="Kafka">
+    | Variable | Example value |
+    |---|---|
+    | `RISEDEV_KAFKA_BOOTSTRAP_SERVERS` | `127.0.0.1:9092` |
+    | `RISEDEV_KAFKA_WITH_OPTIONS_COMMON` | `connector='kafka',properties.bootstrap.server='127.0.0.1:9092'` |
+    | `RPK_BROKERS` | `127.0.0.1:9092` |
+  </Tab>
+  <Tab title="MySQL">
+    | Variable | Example value |
+    |---|---|
+    | `RISEDEV_MYSQL_USER` | `root` |
+    | `RISEDEV_MYSQL_WITH_OPTIONS_COMMON` | `connector='mysql-cdc',hostname='127.0.0.1',port='3306'` |
+  </Tab>
+  <Tab title="PostgreSQL">
+    | Variable | Example value |
+    |---|---|
+    | `RISEDEV_POSTGRES_WITH_OPTIONS_COMMON` | `connector='postgres-cdc',hostname='127.0.0.1',port='5432'` |
+  </Tab>
+  <Tab title="Schema Registry">
+    | Variable | Example value |
+    |---|---|
+    | `RISEDEV_SCHEMA_REGISTRY_URL` | `http://127.0.0.1:8081` |
+  </Tab>
+  <Tab title="Frontend">
+    | Variable | Example value |
+    |---|---|
+    | `RISEDEV_RW_FRONTEND_LISTEN_ADDRESS` | `127.0.0.1` |
+    | `RISEDEV_RW_FRONTEND_PORT` | `4566` |
+  </Tab>
+</Tabs>
+
+For the full list of variables per service, see `src/risedevtool/src/risedev_env.rs`.
+
+### A complete Kafka test example
+
+```text
+control substitution on
+
+# 1. Create the Kafka topic
+system ok
+rpk topic create my_source -p 4
+
+# 2. Produce test data
+system ok
+cat << EOF | rpk topic produce my_source -f "%p %v\n" -p 0
+0 {"v1": 1, "v2": "a"}
+1 {"v1": 2, "v2": "b"}
+2 {"v1": 3, "v2": "c"}
+EOF
+
+# 3. Create the RisingWave source
+statement ok
+CREATE SOURCE s0 (v1 int, v2 varchar) WITH (
+  ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+  topic = 'my_source',
+  scan.startup.mode = 'earliest'
+) FORMAT PLAIN ENCODE JSON;
+
+# 4. Create a materialized view over the source
+statement ok
+CREATE MATERIALIZED VIEW mv0 AS SELECT v1, v2 FROM s0;
+
+# 5. Wait for data to propagate, then verify
+sleep 2s
+
+query IT rowsort
+SELECT v1, v2 FROM mv0;
+----
+1 a
+2 b
+3 c
+
+# 6. Tear down
+statement ok
+DROP MATERIALIZED VIEW mv0;
+
+statement ok
+DROP SOURCE s0;
+
+system ok
+rpk topic delete my_source
+```
+
+### Debugging tips
+
+Check the actual value of an environment variable:
+
+```text
+system ok
+echo $PGPORT
+----
+placeholder
+```
+
+Running `risedev slt` will show a "result mismatch" error that reveals the actual value of `$PGPORT`.
+
+List all currently available environment variables after starting the cluster:
+
+```bash
+./risedev show-risedev-env
+```
+
+<Warning>
+You must start the cluster with `./risedev d <profile>` before running `./risedev slt`. Running the raw `sqllogictest` binary directly will not load the environment variables from `.risingwave/config/risedev-env`.
+</Warning>
+
+## Adding a new connector to the framework
+
+Reference PRs: [#16449](https://github.com/risingwavelabs/risingwave/pull/16449) (user-managed MySQL) and [#16514](https://github.com/risingwavelabs/risingwave/pull/16514) (Docker-based MySQL).
+
+<Steps>
+  <Step title="Add a service template in risedev.yml">
+    Add a new entry to the `template` section of `risedev.yml` defining the service and all its configurable parameters (address, port, credentials, etc.). Document each field with comments.
+
+    ```yaml
+    # risedev.yml (template section)
+    - use: my-new-service
+      address: localhost
+      port: 12345
+      user: admin
+      password: secret
+    ```
+  </Step>
+  <Step title="Add config struct in service_config.rs">
+    In `src/risedevtool/src/service_config.rs`, add a new config struct that mirrors the fields from `risedev.yml`. Implement `ServiceConfig` for it.
+
+    ```rust
+    // src/risedevtool/src/service_config.rs
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct MyNewServiceConfig {
+        pub address: String,
+        pub port: u16,
+        pub user: String,
+        pub password: String,
+        #[serde(rename = "user-managed")]
+        pub user_managed: bool,
+    }
+    ```
+  </Step>
+  <Step title="Implement the service task">
+    Implement the service task that RiseDev runs to start the service. Add it to `src/risedevtool/src/bin/risedev-dev.rs`. For Docker-based services, the task typically pulls and starts a Docker container. For `user-managed` services, the task is a no-op (it just waits for the service to be reachable).
+  </Step>
+  <Step title="Add environment variables in risedev_env.rs">
+    In `src/risedevtool/src/risedev_env.rs`, add the environment variables that `risedev slt` should expose when the service is active.
+
+    ```rust
+    // src/risedevtool/src/risedev_env.rs
+    ServiceConfig::MyNewService(c) => {
+        let host = &c.address;
+        let port = c.port;
+        writeln!(env,
+            r#"RISEDEV_MYNEWSERVICE_WITH_OPTIONS_COMMON="connector='my-new-connector',hostname='{host}',port='{port}'""#
+        ).unwrap();
+    }
+    ```
+  </Step>
+  <Step title="Write end-to-end SLT tests">
+    Write `.slt` test files in `e2e_test/` following the patterns described in the previous section. Use `control substitution on` and the environment variables defined in the previous step. Each test file should be fully self-contained.
+
+    ```
+    # e2e_test/source_inline/my_new_service/basic.slt
+    control substitution on
+
+    system ok
+    # seed test data into the service
+
+    statement ok
+    CREATE SOURCE s0 (...) WITH (
+      ${RISEDEV_MYNEWSERVICE_WITH_OPTIONS_COMMON},
+      ...
+    );
+
+    # verify results ...
+
+    statement ok
+    DROP SOURCE s0;
+    ```
+  </Step>
+</Steps>
+
+## Source connector architecture
+
+Understanding the internal architecture helps when implementing a new source connector.
+
+### Components
+
+A source connector in RisingWave consists of four components:
+
+<CardGroup cols={2}>
+  <Card title="Connector (SplitReader)" icon="plug">
+    Reads from one upstream split (e.g., one Kafka partition). Has fixed, limited concurrency—one connector instance per split.
+  </Card>
+  <Card title="Enumerator (SplitEnumerator)" icon="list">
+    Runs on the meta node. Periodically discovers new splits (e.g., new Kafka partitions) and notifies compute nodes of changes via barrier mutations.
+  </Card>
+  <Card title="ConnectorSource" icon="merge">
+    Unites multiple `SplitReader` instances (one per split) and holds the parser that converts raw bytes to `StreamChunk`s. Spawns one thread per split.
+  </Card>
+  <Card title="SourceExecutor" icon="play">
+    The streaming executor that integrates with the actor model. Combines data chunks from `ConnectorSource` with barrier handling and state snapshotting.
+  </Card>
+</CardGroup>
+
+### Traits to implement
+
+To add a new source connector, implement two Rust traits:
+
+```rust
+// src/connector/src/base.rs
+
+/// Reads messages from one upstream split.
+pub trait SplitReader: Sized {
+    type Properties;
+
+    /// Create a new reader. Must support restoring from a saved state
+    /// (partition + offset) for fault recovery.
+    async fn new(
+        properties: Self::Properties,
+        state: ConnectorState,
+        columns: Option<Vec<Column>>,
+    ) -> Result<Self>;
+
+    /// Return the next batch of messages and their offsets.
+    async fn next(&mut self) -> Result<Option<Vec<SourceMessage>>>;
+}
+
+/// Enumerates splits in the upstream system.
+pub trait SplitEnumerator: Sized {
+    type Split: SplitMetaData + Send + Sync;
+    type Properties;
+
+    /// Create a new enumerator.
+    async fn new(properties: Self::Properties) -> Result<Self>;
+
+    /// Return all current splits (e.g., all Kafka partitions).
+    async fn list_splits(&mut self) -> Result<Vec<Self::Split>>;
+}
+```
+
+### How sources work end-to-end
+
+1. **Source definition**: When `CREATE SOURCE` is executed, the meta service registers the source schema and broadcasts it to compute nodes. A `SourceDesc` is stored in `source_manager` keyed by `table_id`. The source is built but not yet running.
+2. **Executor initialization**: No `SourceExecutor` is built until a materialized view that reads from the source is created. At that point, the executor fetches the `SourceDesc` from `source_manager` and initializes its state store.
+3. **Split assignment**: When the executor receives a barrier containing an `assign_split` mutation (from the `SplitEnumerator` discovering splits), it rebuilds its `ConnectorSource` with the new split assignments and starts reading from the assigned offset.
+4. **State snapshotting**: On every barrier, the `SourceExecutor` snapshots the current offsets of all its splits and labels the snapshot with the barrier's epoch. On recovery, the executor reads the saved state and restores reading from the correct offsets.

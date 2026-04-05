@@ -1,0 +1,382 @@
+---
+title: 'Apache Iceberg integration'
+description: 'How RisingWave natively hosts the Iceberg REST catalog, creates and maintains Iceberg tables, and streams data into the open table format.'
+keywords: ['Iceberg', 'Apache Iceberg', 'REST catalog', 'merge-on-read', 'copy-on-write', 'compaction', 'lakehouse', 'sink']
+---
+
+RisingWave treats Apache Iceberg™ as a first-class citizen. It can host the Iceberg REST catalog, create and manage Iceberg tables through standard SQL, stream data continuously into those tables, perform automatic table maintenance, and read Iceberg tables back for analytics—all without external orchestration tools.
+
+## Hosting the Iceberg REST catalog
+
+RisingWave can act as an **Iceberg REST catalog**, eliminating the need to run a separate catalog service. To enable the hosted catalog, create a connection with `hosted_catalog = true`:
+
+```sql
+-- Store catalog credentials in a secret
+CREATE SECRET iceberg_secret WITH (
+  backend = 'meta'
+) AS 'my_secret_value';
+
+-- Create a hosted-catalog connection
+CREATE CONNECTION my_catalog_conn
+WITH (
+    type             = 'iceberg',
+    warehouse.path   = 's3://my-bucket/iceberg-warehouse',
+    s3.access.key    = SECRET iceberg_secret,
+    s3.secret.key    = SECRET iceberg_secret,
+    s3.endpoint      = 'https://s3.amazonaws.com',
+    s3.region        = 'us-east-1',
+    hosted_catalog   = true
+);
+```
+
+Once the connection is created, point the session at it so that tables created with `ENGINE = ICEBERG` are automatically registered in the hosted catalog:
+
+```sql
+SET iceberg_engine_connection = 'public.my_catalog_conn';
+```
+
+## Creating Iceberg tables via SQL
+
+### Using the Iceberg engine (hosted catalog)
+
+With `iceberg_engine_connection` set, create a native Iceberg table by specifying `ENGINE = ICEBERG`. The table is immediately readable by other query engines that support the Iceberg REST catalog protocol.
+
+```sql
+CREATE TABLE events (
+    event_id    BIGINT,
+    user_id     INT,
+    event_type  VARCHAR,
+    occurred_at TIMESTAMPTZ,
+    PRIMARY KEY (event_id)
+)
+WITH (commit_checkpoint_interval = 1)
+ENGINE = ICEBERG;
+```
+
+### Using a sink with `create_table_if_not_exists`
+
+Alternatively, create an Iceberg table implicitly when creating a sink:
+
+```sql
+CREATE SINK my_iceberg_sink
+FROM source_table
+WITH (
+    connector                  = 'iceberg',
+    type                       = 'upsert',
+    primary_key                = 'event_id',
+    catalog.type               = 'storage',
+    catalog.name               = 'my_catalog',
+    database.name              = 'my_db',
+    table.name                 = 'events',
+    warehouse.path             = 's3://my-bucket/iceberg-warehouse',
+    s3.region                  = 'us-east-1',
+    s3.access.key              = 'ACCESS_KEY',
+    s3.secret.key              = 'SECRET_KEY',
+    create_table_if_not_exists = 'true'
+);
+```
+
+## Supported catalog types
+
+RisingWave can connect to several Iceberg catalog backends via `catalog.type`:
+
+| Value | Description |
+|---|---|
+| `storage` | File-system or S3-based storage catalog (default) |
+| `rest` / `rest_rust` | Iceberg REST catalog |
+| `glue` | AWS Glue Data Catalog |
+| `hive` | Apache Hive Metastore |
+| `jdbc` | JDBC-backed catalog |
+
+```sql
+-- REST catalog example
+CREATE CONNECTION rest_catalog_conn
+WITH (
+    type            = 'iceberg',
+    catalog.type    = 'rest',
+    catalog.uri     = 'https://my-rest-catalog.example.com',
+    catalog.token   = 'my-bearer-token',
+    warehouse.path  = 's3://my-bucket/warehouse'
+);
+```
+
+## Write modes: Merge-on-Read vs Copy-on-Write
+
+RisingWave supports two write modes for upsert sinks, configured via `write_mode`. The default is `merge-on-read`.
+
+<Tabs>
+  <Tab title="Merge-on-Read (default)">
+    New data is written as **delete files** alongside existing data files. Readers merge the data files and delete files at query time. This minimizes write amplification and is optimal for high-throughput ingestion workloads where reads can tolerate some merge overhead.
+
+    ```sql
+    CREATE SINK events_sink
+    FROM events_mv
+    WITH (
+        connector   = 'iceberg',
+        type        = 'upsert',
+        write_mode  = 'merge-on-read',
+        primary_key = 'event_id',
+        catalog.type = 'storage',
+        database.name = 'my_db',
+        table.name  = 'events',
+        warehouse.path = 's3://my-bucket/warehouse',
+        s3.region   = 'us-east-1',
+        s3.access.key = 'ACCESS_KEY',
+        s3.secret.key = 'SECRET_KEY'
+    );
+    ```
+  </Tab>
+  <Tab title="Copy-on-Write">
+    On each commit, RisingWave rewrites affected data files to incorporate the changes. Readers always see clean Parquet files with no delete-file merging required. Best for workloads that prioritize read performance over write throughput.
+
+    ```sql
+    CREATE SINK events_sink
+    FROM events_mv
+    WITH (
+        connector   = 'iceberg',
+        type        = 'upsert',
+        write_mode  = 'copy-on-write',
+        primary_key = 'event_id',
+        catalog.type = 'storage',
+        database.name = 'my_db',
+        table.name  = 'events',
+        warehouse.path = 's3://my-bucket/warehouse',
+        s3.region   = 'us-east-1',
+        s3.access.key = 'ACCESS_KEY',
+        s3.secret.key = 'SECRET_KEY'
+    );
+    ```
+
+    <Warning>
+    Copy-on-Write is only supported for `upsert` sinks. Using it with `append-only` sinks returns a configuration error.
+    </Warning>
+  </Tab>
+</Tabs>
+
+## Streaming data into Iceberg tables
+
+### Append-only sink from a materialized view
+
+```sql
+-- Source table fed from Kafka
+CREATE TABLE page_clicks (
+    click_id   BIGINT,
+    page_id    INT,
+    user_id    INT,
+    clicked_at TIMESTAMPTZ
+) WITH (connector = 'kafka', ...);
+
+-- Materialized view with enrichment
+CREATE MATERIALIZED VIEW enriched_clicks AS
+SELECT c.click_id, c.page_id, c.user_id, p.page_name, c.clicked_at
+FROM page_clicks c
+JOIN pages p ON c.page_id = p.id;
+
+-- Stream the MV into Iceberg
+CREATE SINK clicks_iceberg_sink
+FROM enriched_clicks
+WITH (
+    connector              = 'iceberg',
+    type                   = 'append-only',
+    catalog.type           = 'storage',
+    database.name          = 'analytics',
+    table.name             = 'enriched_clicks',
+    warehouse.path         = 's3://my-bucket/warehouse',
+    s3.region              = 'us-east-1',
+    s3.access.key          = 'ACCESS_KEY',
+    s3.secret.key          = 'SECRET_KEY',
+    commit_checkpoint_interval = 60
+);
+```
+
+### Upsert sink with primary key and partitioning
+
+```sql
+CREATE SINK orders_iceberg_sink
+FROM orders_mv
+WITH (
+    connector              = 'iceberg',
+    type                   = 'upsert',
+    primary_key            = 'order_id',
+    partition_by           = 'order_date',
+    catalog.type           = 'storage',
+    database.name          = 'transactions',
+    table.name             = 'orders',
+    warehouse.path         = 's3://my-bucket/warehouse',
+    s3.region              = 'us-east-1',
+    s3.access.key          = 'ACCESS_KEY',
+    s3.secret.key          = 'SECRET_KEY',
+    commit_checkpoint_interval = 60
+);
+```
+
+<Info>
+`commit_checkpoint_interval` controls how many checkpoint epochs elapse between Iceberg commits. The default is 60. A value of 1 commits every checkpoint (highest freshness, more small files). Higher values reduce file count at the cost of latency before data is visible.
+</Info>
+
+### Using a shared connection object
+
+Catalog credentials can be extracted into a reusable `CONNECTION` object:
+
+```sql
+CREATE CONNECTION iceberg_conn WITH (
+    type           = 'iceberg',
+    catalog.name   = 'prod',
+    catalog.type   = 'storage',
+    warehouse.path = 's3://my-bucket/iceberg-data',
+    s3.endpoint    = 'https://s3.amazonaws.com',
+    s3.region      = 'us-east-1',
+    s3.access.key  = 'ACCESS_KEY',
+    s3.secret.key  = 'SECRET_KEY'
+);
+
+CREATE SINK my_sink FROM source_mv WITH (
+    connector     = 'iceberg',
+    type          = 'upsert',
+    connection    = iceberg_conn,
+    database.name = 'my_db',
+    table.name    = 'my_table',
+    primary_key   = 'id',
+    create_table_if_not_exists = 'true',
+    commit_checkpoint_interval = 1
+);
+```
+
+## Built-in table maintenance
+
+Because RisingWave manages Iceberg tables directly, it can perform maintenance automatically without external tools such as Apache Spark or Flink.
+
+### Compaction
+
+Enable automatic compaction on the sink to reduce small-file accumulation:
+
+```sql
+CREATE SINK events_sink
+FROM events_mv
+WITH (
+    connector                          = 'iceberg',
+    type                               = 'upsert',
+    write_mode                         = 'merge-on-read',
+    primary_key                        = 'event_id',
+    enable_compaction                  = 'true',
+    compaction_interval_sec            = 600,
+    compaction.type                    = 'files-with-delete',
+    compaction.target_file_size_mb     = 128,
+    compaction.small_files_threshold_mb = 16,
+    compaction.delete_files_count_threshold = 10,
+    catalog.type  = 'storage',
+    database.name = 'my_db',
+    table.name    = 'events',
+    warehouse.path = 's3://my-bucket/warehouse',
+    s3.region     = 'us-east-1',
+    s3.access.key = 'ACCESS_KEY',
+    s3.secret.key = 'SECRET_KEY'
+);
+```
+
+**Compaction types:**
+
+| `compaction.type` | When to use |
+|---|---|
+| `full` | Rewrites all data files. Maximum read performance after compaction. |
+| `small-files` | Merges only files smaller than `compaction.small_files_threshold_mb`. Lower write amplification. |
+| `files-with-delete` | Rewrites only data files that have associated delete files. Ideal for Merge-on-Read to clean up accumulated deletes. |
+
+### Snapshot expiration (vacuum)
+
+Expire old snapshots to reclaim S3 storage:
+
+```sql
+CREATE SINK events_sink
+FROM events_mv
+WITH (
+    connector                                   = 'iceberg',
+    type                                        = 'upsert',
+    primary_key                                 = 'event_id',
+    enable_snapshot_expiration                  = 'true',
+    snapshot_expiration_retain_last             = 5,
+    snapshot_expiration_max_age_millis          = 86400000,
+    snapshot_expiration_clear_expired_files     = 'true',
+    snapshot_expiration_clear_expired_meta_data = 'true',
+    catalog.type  = 'storage',
+    database.name = 'my_db',
+    table.name    = 'events',
+    warehouse.path = 's3://my-bucket/warehouse',
+    s3.region     = 'us-east-1',
+    s3.access.key = 'ACCESS_KEY',
+    s3.secret.key = 'SECRET_KEY'
+);
+```
+
+| Option | Description |
+|---|---|
+| `snapshot_expiration_retain_last` | Minimum number of snapshots to keep regardless of age |
+| `snapshot_expiration_max_age_millis` | Delete snapshots older than this threshold (in milliseconds) |
+| `snapshot_expiration_clear_expired_files` | Also delete the underlying data files referenced only by expired snapshots |
+| `snapshot_expiration_clear_expired_meta_data` | Also delete expired metadata files |
+
+## Reading from Iceberg tables
+
+RisingWave can read Iceberg tables as a **source**, making them queryable with standard SQL including predicate pushdown.
+
+```sql
+CREATE SOURCE iceberg_orders
+WITH (
+    connector     = 'iceberg',
+    connection    = iceberg_conn,
+    database.name = 'my_db',
+    table.name    = 'orders'
+);
+
+-- Query with predicate pushdown
+SELECT order_id, customer_id, total
+FROM iceberg_orders
+WHERE order_date > '2024-01-01'
+  AND total > 1000
+ORDER BY order_date DESC
+LIMIT 100;
+```
+
+Predicates on numeric and string columns are pushed down to the Iceberg scan layer (`BatchIcebergScan`), which uses Iceberg's file-level statistics to skip files that cannot contain matching rows.
+
+### System catalog views for Iceberg
+
+RisingWave exposes internal Iceberg metadata through system catalog views:
+
+```sql
+-- List all Iceberg tables registered in RisingWave
+SELECT * FROM rw_iceberg_tables;
+
+-- Inspect Iceberg namespace properties
+SELECT * FROM rw_iceberg_namespace_properties;
+
+-- View all files in an Iceberg table
+SELECT * FROM rw_iceberg_all_files
+WHERE table_name = 'orders';
+
+-- View data files for the current snapshot
+SELECT * FROM rw_iceberg_files
+WHERE table_name = 'orders';
+```
+
+## Interoperability with other query engines
+
+Because RisingWave writes standard Apache Iceberg™ format (Parquet data files, Iceberg metadata JSON), the tables are immediately accessible from any Iceberg-compatible engine:
+
+<CardGroup cols={3}>
+  <Card title="Apache Spark" icon="fire">
+    Read RisingWave-managed Iceberg tables directly from Spark for large-scale batch analytics.
+  </Card>
+  <Card title="Trino / Presto" icon="database">
+    Query Iceberg tables via the Trino Iceberg connector for federated SQL analytics.
+  </Card>
+  <Card title="Apache Flink" icon="bolt">
+    Use the Flink Iceberg sink or source to exchange data with RisingWave-managed tables.
+  </Card>
+</CardGroup>
+
+When using the hosted REST catalog, other engines connect to RisingWave's catalog endpoint to discover table metadata. When using an external catalog (REST, Glue, Hive), RisingWave registers tables in that catalog, and other engines query through the same catalog without any special configuration.
+
+<Tip>
+Use [Nimtable](https://github.com/nimtable/nimtable), an open-source observability tool developed by RisingWave, to explore and monitor Iceberg tables managed by RisingWave.
+</Tip>

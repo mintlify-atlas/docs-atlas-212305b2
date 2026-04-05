@@ -1,0 +1,172 @@
+---
+title: "Architecture"
+description: "How RisingWave's distributed components work together to deliver real-time stream processing."
+---
+
+RisingWave is a distributed system built around a disaggregated compute-storage architecture. Compute nodes process queries and stream pipelines, while all persistent state — including tables, materialized views, and intermediate streaming states — is stored in S3-compatible object storage. This separation allows compute nodes to scale in or out instantly without migrating data.
+
+The system exposes a PostgreSQL wire protocol interface, meaning any Postgres-compatible client (psql, JDBC, SQLAlchemy, etc.) connects directly without custom drivers.
+
+## Node types
+
+There are four types of nodes in a RisingWave cluster:
+
+<CardGroup cols={2}>
+  <Card title="Frontend" icon="browser">
+    A **stateless proxy** that accepts user connections via the PostgreSQL wire protocol. Responsible for SQL parsing, query validation, query optimization, and returning results. Multiple frontend nodes can run in parallel for horizontal scaling of the serving layer.
+  </Card>
+  <Card title="ComputeNode" icon="microchip">
+    Executes optimized query plans for both batch queries and streaming pipelines. Each compute node hosts a collection of long-running **actors** — lightweight async tasks that process stream data. Compute nodes read and write state to the Hummock storage engine backed by S3.
+  </Card>
+  <Card title="Compactor" icon="layer-group">
+    A **stateless worker** dedicated to executing compaction tasks for the Hummock storage engine. Compaction merges and garbage-collects SSTable files in object storage, keeping read performance high and storage costs low. Compactors can scale independently of compute.
+  </Card>
+  <Card title="MetaServer" icon="server">
+    The **central coordination service** for the entire cluster. Manages cluster membership, stream graph topology, catalog updates, checkpoint scheduling, and storage metadata. Acts as a failure detector by sending periodic heartbeats to frontend and compute nodes.
+  </Card>
+</CardGroup>
+
+### MetaServer sub-components
+
+The MetaServer hosts several internal managers that coordinate cluster-wide operations:
+
+| Sub-component | Responsibility |
+|---|---|
+| **ClusterManager** | Tracks the address and health status of all nodes in the cluster |
+| **StreamManager** | Manages the stream execution graph — which actors exist and how they are connected |
+| **CatalogManager** | Handles all DDL (`CREATE`, `DROP`, `ALTER`). Propagates catalog changes to all frontend nodes asynchronously |
+| **BarrierManager** | Injects checkpoint barriers into the stream graph and collects acknowledgements. Initiates checkpoints on a regular schedule |
+| **HummockManager** | Maintains the SSTable file manifest and version history for the Hummock storage engine |
+| **CompactionManager** | Assigns compaction tasks to Compactor nodes and tracks their completion |
+
+<Note>
+  For production deployments, the MetaServer uses a PostgreSQL database as its backing store to ensure metadata durability. The Docker Compose setup connects MetaServer to a `postgres-0` container for this purpose.
+</Note>
+
+## Execution modes
+
+RisingWave supports two execution modes that serve different query patterns.
+
+### Batch-query mode
+
+When you issue a `SELECT` statement, RisingWave executes it as a **batch query**. The query is parsed and optimized at the frontend, then broken into **plan fragments** — independent scheduling units distributed across compute nodes.
+
+```sql
+SELECT SUM(t.quantity) FROM t GROUP BY t.company;
+```
+
+Each plan fragment is distributed to compute nodes as parallel **tasks**. By default, parallelism equals the total number of CPU cores across all compute nodes. For example, a cluster with 3 compute nodes each having 4 cores runs up to 12 parallel tasks for a single query.
+
+The `TableScan` operator at the leaf of the plan reads data from the Hummock state store, which holds tables and materialized views on S3. Only tables and materialized views are queryable by batch queries — internal streaming state is not exposed.
+
+### Streaming mode
+
+The second execution mode is **streaming**. You define a streaming pipeline using `CREATE MATERIALIZED VIEW`:
+
+```sql
+CREATE MATERIALIZED VIEW mv1 AS
+SELECT SUM(t.quantity) AS q FROM t GROUP BY t.company;
+```
+
+When this statement executes:
+
+1. The frontend builds a **stream plan** — a logical DAG of relational operators representing the dataflow.
+2. The MetaServer's stream fragmenter breaks the plan into **stream fragments** and duplicates fragments as needed for parallelism.
+3. Fragments are distributed to compute nodes, which instantiate local **actors** for each parallel unit.
+4. The MetaServer notifies all compute nodes to start processing.
+
+Once running, the materialized view updates incrementally as new data arrives. For example, given an input sequence `[(2, "AMERICA"), (3, "ASIA"), (4, "AMERICA"), (5, "ASIA")]`, the view reflects:
+
+| q  | company |
+|----|---------|
+| 6  | AMERICA |
+| 8  | ASIA    |
+
+When the next batch arrives `[(6, "EUROPE"), (7, "EUROPE")]`, only the EUROPE row is added — existing rows are not recomputed:
+
+| q  | company |
+|----|---------|
+| 6  | AMERICA |
+| 8  | ASIA    |
+| 13 | EUROPE  |
+
+Materialized views can be chained. A downstream `mv2` or `mv3` can read directly from `mv1`, reusing its computed state and eliminating redundant work.
+
+### Actor model
+
+Each actor in the streaming engine is an async task managed by the Tokio runtime. Actors communicate through:
+
+- **In-process channels** for actors on the same compute node
+- **RPC-based exchange service** for actors on different compute nodes
+
+Each actor consists of:
+- An optional **Merger** that combines input from multiple upstream actors and aligns checkpoint barriers
+- A **chain of executors** where each executor computes incremental delta updates
+- An optional **Dispatcher** that routes output to downstream actors by hash or round-robin
+
+## Data flow
+
+```text
+Postgres client
+      │
+      │  TCP / Postgres wire protocol
+      ▼
+  Frontend (stateless, parse → optimize → dispatch)
+      │
+      │  gRPC
+      ▼
+  ComputeNode ◄──────► MetaServer
+  (actors / executors)   (ClusterManager, StreamManager,
+      │                   CatalogManager, BarrierManager,
+      │                   HummockManager, CompactionManager)
+      │
+      │  Hummock client API
+      ▼
+  S3 / MinIO  ◄──── Compactor (background SST merging)
+  (SSTable files)
+      ▲
+      │  stream source ingestion
+Kafka / Kinesis / Pulsar / CDC
+```
+
+Streaming sources such as Kafka, Redpanda, AWS Kinesis, Apache Pulsar, and Google Pub/Sub are consumed directly by compute node actors. Each compute node reads from the partitions assigned to it and writes state updates into Hummock.
+
+## Storage architecture: Hummock
+
+All streaming executors store their internal state in **Hummock**, RisingWave's cloud-native LSM-Tree-based storage engine. Hummock is purpose-built for the streaming workload — it is not a general-purpose key-value store.
+
+### Architecture
+
+Hummock has three logical components:
+
+- **HummockManager** (on MetaServer): Maintains the SSTable file manifest, tracks file lifecycles, and coordinates version upgrades across the cluster.
+- **Hummock clients** (on compute, frontend, and compactor nodes): Expose `ingest_batch`, `get`, and `scan` APIs to executors. Uploads new SSTable files to S3 on every checkpoint and notifies HummockManager.
+- **Shared object storage** (S3 or MinIO): Stores all SSTable (SST) files. Provides durable, cheap, infinitely scalable persistence.
+
+### Checkpoint and consistency
+
+RisingWave uses a **Chandy-Lamport style barrier-based checkpoint** algorithm to guarantee consistency:
+
+1. The BarrierManager injects a special barrier message into all source actors.
+2. The barrier flows through the stream graph, epoch by epoch, just like data records.
+3. When an actor processes a barrier, it flushes all dirty state to a shared buffer on its compute node.
+4. The compute node asynchronously uploads the shared buffer as a single SST file to S3.
+5. Once all actors acknowledge the barrier, a consistent checkpoint is complete.
+
+This design keeps checkpoint overhead off the critical path — stream processing continues while the async upload happens in the background.
+
+### Fault tolerance and scaling
+
+If a compute node fails, the MetaServer detects it via missed heartbeats and triggers recovery. The streaming pipeline is rebuilt and each executor resets to the latest consistent checkpoint from S3. Recovery typically completes in seconds.
+
+Because all state lives in S3, **compute nodes are stateless with respect to durable data**. Adding or removing compute nodes requires no data migration — RisingWave redistributes the actor assignments and each new actor reads its initial state from the existing S3 checkpoint.
+
+<Tip>
+  For workloads with frequent small reads, RisingWave supports an **elastic disk cache** that uses local SSDs or EBS volumes as a caching layer in front of S3. This reduces S3 access latency and cost without sacrificing the disaggregated architecture.
+</Tip>
+
+### SSTable format
+
+Key-value pairs in Hummock are stored in block-based SSTables. Each key is stored with its **epoch** (logical timestamp). Within an SST, pairs are sorted first by user key (lexicographical), then by epoch descending. Compaction merges SST files, applies tombstones, and enforces watermarks to reclaim storage.
+
+Hummock's design is intentionally similar to RocksDB's LSM-Tree structure, but it externalizes all storage to S3 — eliminating the operational burden of local disk management on compute nodes.

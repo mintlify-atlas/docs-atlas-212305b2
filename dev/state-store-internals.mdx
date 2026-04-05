@@ -1,0 +1,276 @@
+---
+title: 'State store internals (Hummock)'
+description: 'A contributor-level deep-dive into Hummock, RisingWave's cloud-native LSM-Tree state store: architecture, KV API, SSTable format, write and read paths, compaction, MVCC, and version management.'
+keywords: ['hummock', 'state store', 'LSM', 'SSTable', 'compaction', 'MVCC', 'epoch', 'shared buffer', 'S3']
+---
+
+Hummock is RisingWave's cloud-native, LSM-Tree-based state store. It is co-designed with the streaming engine rather than being a general-purpose key-value store. This document explains its internals for contributors.
+
+<Note>
+Reading this document requires prior knowledge of LSM-Tree-based storage engines such as RocksDB or LevelDB.
+</Note>
+
+## Architecture overview
+
+<CardGroup cols={3}>
+  <Card title="Hummock manager" icon="server">
+    Runs on the meta node. Manages the global version of the LSM (the list of SST files), epoch lifecycle, snapshot pinning, and compaction scheduling.
+  </Card>
+  <Card title="Hummock clients" icon="computer">
+    Run on every worker node (compute, frontend, compactor). Each client caches a recent version locally, writes to a shared buffer, and uploads SSTs to S3.
+  </Card>
+  <Card title="Shared object storage" icon="cloud">
+    S3 or any S3-compatible service. Stores all SSTable `.data` and `.meta` files. Provides cheap, infinite, durable storage.
+  </Card>
+</CardGroup>
+
+```text
+[Streaming Executors]
+        │ write batches
+        ▼
+[Hummock Client / Shared Buffer]  ──── flush + upload ──▶ [S3: SST files]
+        │                                                         │
+        │ notify new SSTs                                         │
+        ▼                                                         │
+[Hummock Manager (meta node)]  ──── version + compaction ────────┘
+        │
+        │ pin snapshot / pin version
+        ▼
+[Batch query compute nodes]
+```
+
+Every write produces new SST files on S3. The Hummock manager tracks all SST files and their association with versions and epochs. Compaction runs on dedicated compactor nodes.
+
+## Workload characteristics
+
+The streaming state store has three distinguishing characteristics that shaped Hummock's design:
+
+1. **Executor-local access**: Each streaming executor reads and writes only its own key range. There is no cross-executor sharing of state at read/write time.
+2. **Node-local reads**: Writes on one node can be read immediately from the same node. Reading data written on a different node requires `wait_epoch` to ensure the remote node's data has been flushed and committed.
+3. **Serial epoch-based commits**: States are persisted epoch by epoch via the barrier-based checkpoint algorithm. This allows the write path to be optimized specifically for epoch-aligned batch writes.
+
+## The Hummock KV API
+
+Source: `src/storage/src/hummock/mod.rs`
+
+Hummock exposes three core operations. All operations are epoch-aware.
+
+### `ingest_batch`
+
+Writes a batch of key-value operations at a given epoch.
+
+```rust
+// Caller must provide a sorted, deduplicated list of (key, operation) pairs.
+// [a => Put(1), b => Put(2)] at epoch 1   ✓ valid
+// [a => Put(1), a => Delete, b => Put(2)] at epoch 1   ✗ invalid (duplicate key)
+// [b => Put(1), a => Put(2)] at epoch 1   ✗ invalid (not sorted)
+```
+
+Constraints:
+- The key list must be **sorted** in lexicographic order.
+- Each key must appear **at most once** within a single batch (one operation per key per epoch).
+- Operations are `Put(value)` or `Delete`.
+
+Writes land in the compute node's **shared buffer** and are not immediately persisted to S3. Persistence happens asynchronously during the checkpoint procedure.
+
+### `get`
+
+Point lookup for a user key at a specified epoch. Returns the most recent value with epoch ≤ the read epoch.
+
+### `scan`
+
+Range scan over a key range at a specified epoch. Returns all user keys in the range whose most recent version has epoch ≤ the read epoch.
+
+**Snapshot semantics**: A snapshot must be acquired before reading and released afterwards. Pinning a snapshot prevents the Hummock manager from vacuuming data from that epoch via compaction.
+
+## Key encoding
+
+Every key stored in an SST is a **full key**: the user key followed by an 8-byte epoch, encoded in big-endian.
+
+```text
+Full key layout:
+┌──────────────────────┬─────────────────────┐
+│   user key (bytes)   │  epoch (8 bytes BE)  │
+└──────────────────────┴─────────────────────┘
+```
+
+Within an SST, key-value pairs are sorted:
+1. First by **user key** in lexicographic (ascending) order.
+2. Then by **epoch** in descending order (newest first).
+
+This means for a given user key, the most recent version appears first, which makes point lookups efficient: scan forward until you find an epoch ≤ your read epoch.
+
+**Example**: Two write batches followed by compaction produce the following SST layout:
+
+```text
+write a => 1, b => 2 at epoch 1
+write a => Delete, b => 3 at epoch 2
+
+SST after compaction (min watermark = 0):
+(a, epoch=2) => Delete
+(a, epoch=1) => 1
+(b, epoch=2) => 3
+(b, epoch=1) => 2
+```
+
+Full key comparison must always use `KeyComparator` to respect the (user_key ASC, epoch DESC) ordering.
+
+## SSTable format
+
+An SST consists of two files on S3:
+
+| File | Contents |
+|---|---|
+| `<id>.data` | Data file. A sequence of ~64 KB blocks, each containing the actual key-value pairs. |
+| `<id>.meta` | Meta file. Contains the min/max key index, Bloom filter, and per-block metadata (offsets, sizes, checksums). |
+
+The Bloom filter in `.meta` enables fast negative lookups for point `get` operations: if the key is not in the filter, the block is skipped entirely.
+
+Source: `src/storage/src/hummock/sstable/`
+
+## Write path
+
+<Steps>
+  <Step title="Executor writes to shared buffer">
+    When a streaming executor processes a barrier, it calls `ingest_batch` with the write batch for the current epoch. The write lands in the compute node's in-memory shared buffer. It is immediately readable from the same node (read-after-write within epoch).
+  </Step>
+  <Step title="Checkpoint barrier triggers upload">
+    After the checkpoint barrier has been collected by the meta service (all executors on all nodes have confirmed the barrier), the Hummock client on each compute node is instructed to flush its shared buffer.
+  </Step>
+  <Step title="Batch and generate SSTs">
+    The Hummock client batches all write batches from the epoch into one or more SST files. Batching is critical: a single epoch can produce hundreds of write batches from different executors; batching them into a single SST (or a small number) dramatically reduces L0 file count.
+  </Step>
+  <Step title="Upload SSTs to S3">
+    The SST `.data` and `.meta` files are uploaded to S3. Once uploaded, the data is durable.
+  </Step>
+  <Step title="Notify Hummock manager">
+    The compute node notifies the Hummock manager of the new SSTs. The manager creates a new **version** that includes these SSTs associated with the committed epoch.
+  </Step>
+  <Step title="Epoch committed">
+    The manager advances `max_committed_epoch`. The epoch is now committed and its data is visible to batch queries.
+  </Step>
+</Steps>
+
+## Read path
+
+<Steps>
+  <Step title="Acquire a version and epoch">
+    The Hummock client uses its locally cached **version** (the consistent snapshot of all SST files) and the read epoch to set up the read. The local version is updated when the client writes a new batch or when the background version refresher triggers.
+  </Step>
+  <Step title="Select candidate SSTs">
+    For `scan`: select all SSTs whose key range overlaps the scan range. For `get`: additionally filter by Bloom filter to quickly eliminate SSTs that cannot contain the key.
+  </Step>
+  <Step title="Build MergeIterator">
+    Compose a `MergeIterator` over all candidate SSTs. The `MergeIterator` merges multiple sorted SST iterators into a single sorted stream of full keys.
+  </Step>
+  <Step title="Wrap with UserIterator">
+    Create a `UserIterator` on top of `MergeIterator`. For each user key, the `UserIterator` picks the first full key whose epoch ≤ the read epoch, implementing MVCC snapshot isolation.
+  </Step>
+</Steps>
+
+### Iterator hierarchy
+
+| Iterator | Role |
+|---|---|
+| `BlockIterator` | Iterates key-value pairs within a single 64 KB block of an SST. |
+| `SSTableIterator` | Iterates all blocks of a single SST. |
+| `ConcatIterator` | Iterates multiple SSTs with **non-overlapping** key ranges (used for lower LSM levels). |
+| `MergeIterator` | Merges multiple iterators with **overlapping** key ranges (used for L0). |
+| `UserIterator` | Wraps internal iterators; outputs one value per user key at epoch ≤ read epoch. |
+
+Source: `src/storage/src/hummock/iterator/`
+
+## Shared buffer internals
+
+The shared buffer serves three purposes:
+
+1. **Batch writes** to reduce the number of SST files uploaded per epoch. Without batching, a single epoch can produce 200-300 SSTs from individual executor write batches.
+2. **Async checkpoint**: executors write to the shared buffer synchronously during barrier processing, while the actual S3 upload happens asynchronously—allowing stream processing to continue immediately after the barrier is forwarded.
+3. **Read-after-write within epoch**: executors can read back their own writes within the same epoch without waiting for S3 upload. The read path merges the shared buffer's in-memory data with committed SSTs from S3.
+
+During an active checkpoint, the read set is:
+- All committed SSTs from S3, read at epoch ≤ the previous committed epoch.
+- All immutable memtables in the shared buffer for the current checkpoint epoch.
+
+This combined view provides a consistent snapshot for each executor during barrier processing.
+
+## Compaction
+
+Hummock uses a **leveled compaction** strategy similar to RocksDB. Compaction merges L0 SSTs (which have overlapping key ranges) into higher levels (which have non-overlapping key ranges per level), reducing read amplification.
+
+**Compactor node**: Compaction runs on a dedicated compactor worker node. The compactor:
+1. Listens for compaction job assignments from the Hummock manager (on the meta node).
+2. Downloads the source SSTs from S3.
+3. Merges and sorts key-value pairs, applying MVCC garbage collection (see below).
+4. Uploads the output SSTs to S3.
+5. Reports completion to the Hummock manager, which updates the current version.
+
+<Note>
+In in-memory mode (used for local development and testing), the compactor runs as a thread inside the compute node rather than as a separate process.
+</Note>
+
+## MVCC and epoch watermarks
+
+Hummock supports **multi-version concurrency control** (MVCC) by retaining multiple versions of each key, one per epoch. A key-value pair is retained during compaction if either:
+
+1. It is the **latest version** of the user key (regardless of epoch), or
+2. Its epoch is **above the epoch low watermark** tracked in active Hummock snapshots.
+
+The low watermark is the minimum epoch of all currently pinned snapshots across all nodes. Compaction never removes a version that a live reader might need.
+
+Once no snapshot references an epoch, its data can be garbage collected during the next compaction pass.
+
+## Version management and vacuuming
+
+Every operation on the Hummock LSM tree produces a new **version** on the Hummock manager:
+- Adding new L0 SSTs (from a checkpoint).
+- Completing a compaction job (old SSTs replaced by new ones).
+
+A version consists of:
+- The list of all SST files (organized by LSM level).
+- `max_committed_epoch`: the highest epoch whose data is fully committed.
+- SSTs belonging to in-progress (uncommitted) epochs.
+
+**Pinning**: Readers pin a version and/or snapshot before reading to prevent the manager from vacuuming the files they need:
+- **Pin version**: prevents SST files in the version from being deleted.
+- **Pin snapshot**: prevents data at or above the pinned epoch from being garbage collected by compaction.
+
+Currently, snapshot pinning is performed on the frontend side only. The frontend gets the latest epoch from the meta service, embeds it in the query plan, and pins the snapshot for the duration of the batch query.
+
+**Vacuuming**: A background vacuum task on the Hummock manager periodically scans for versions with no active references and physically deletes the corresponding S3 files.
+
+```text
+Version lifecycle:
+  new SSTs uploaded ──▶ new version created ──▶ version pinned by readers
+                                                       │
+                                         no more references
+                                                       │
+                                                       ▼
+                                            vacuum task deletes S3 files
+```
+
+## Checkpointing in streaming: epoch flow
+
+From the perspective of streaming executors, epoch transitions work as follows:
+
+1. Executor receives a barrier with `epoch = E_new`.
+2. All data received before this barrier belongs to `epoch = E_prev` (the previous epoch).
+3. The executor writes its state for `E_prev` to the shared buffer.
+4. The executor advances its read and write epoch to `E_new`.
+
+After the barrier of epoch `E_new` is collected by the meta service, the system can safely initiate the checkpoint for `E_prev`. The Hummock client flushes the shared buffer for `E_prev` and uploads SSTs. Once all compute nodes complete, the manager commits `E_prev`.
+
+<Warning>
+Epoch numbers are generated from machine time combined with a serial number. Do not assume that adjacent epochs differ by exactly 1. Always use the epoch values carried in barrier messages.
+</Warning>
+
+## Source files
+
+| Component | Location |
+|---|---|
+| Hummock client | `src/storage/src/hummock/mod.rs` |
+| SSTable encoding | `src/storage/src/hummock/sstable/` |
+| Iterators | `src/storage/src/hummock/iterator/` |
+| Shared buffer | `src/storage/src/hummock/shared_buffer/` |
+| Hummock manager (meta) | `src/meta/src/hummock/` |
+| Compactor | `src/storage/src/hummock/compactor/` |

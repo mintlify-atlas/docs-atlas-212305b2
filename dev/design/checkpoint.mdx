@@ -1,0 +1,148 @@
+---
+title: 'Checkpoint'
+description: 'How RisingWave achieves consistent snapshots and fault tolerance using a Chandy-Lamport style barrier-based checkpoint algorithm.'
+keywords: ['checkpoint', 'barrier', 'Chandy-Lamport', 'epoch', 'consistency', 'fault tolerance', 'shared buffer', 'SST']
+---
+
+RisingWave uses a barrier-based checkpoint algorithm to maintain consistent snapshots across all streaming operators. This page describes the consistency model, the checkpoint algorithm, the storage interaction, and the recovery procedure.
+
+## Consistency model
+
+RisingWave provides two consistency guarantees for queries on tables and materialized views:
+
+**Consistency**: Given a query Q issued at time t, the system returns a result consistent with some snapshot at timestamp t′ ≤ t. In other words, the result reflects a complete and correct state of the world at some prior point in time, not an arbitrary mix of states from different times.
+
+**Monotonicity**: For two queries on timestamps t₁ < t₂ returning snapshots at t₁′ and t₂′ respectively, it is guaranteed that t₁′ < t₂′. Later queries always reflect later (or equal) snapshots, never older ones.
+
+<Note>
+RisingWave does **not** guarantee read-after-write consistency. A write is not immediately visible to subsequent reads. Use the `FLUSH` command to ensure all pending changes have been committed before querying.
+
+Changes propagate from sources through the streaming graph to materialized views, and at least one checkpoint barrier must complete before those changes become visible.
+</Note>
+
+Consistent checkpoints serve two roles in the system:
+
+1. **Fault tolerance**: Stateful operators can recover their state from the last consistent checkpoint after a failure.
+2. **Consistent snapshots**: The data visible to batch queries is exactly the latest completed checkpoint, guaranteeing that tables and materialized views reflect the same point in time.
+
+## The Chandy-Lamport barrier algorithm
+
+RisingWave implements a [Chandy-Lamport style](https://en.wikipedia.org/wiki/Chandy%E2%80%93Lamport_algorithm) distributed snapshot algorithm using **checkpoint barriers**.
+
+A barrier is a special control message that flows through the streaming graph from sources to sinks (materialized views), cutting the data stream into epochs. All data before a barrier belongs to one epoch; all data after it belongs to the next.
+
+```protobuf
+// proto/stream_plan.proto
+message Barrier {
+  enum BarrierKind {
+    BARRIER_KIND_INITIAL    = 1;  // first barrier after startup or recovery
+    BARRIER_KIND_BARRIER    = 2;  // normal barrier; flush local state only
+    BARRIER_KIND_CHECKPOINT = 3;  // checkpoint barrier; sync to shared storage
+  }
+
+  data.Epoch epoch         = 1;
+  BarrierMutation mutation = 3;
+  BarrierKind kind         = 9;
+}
+```
+
+### Checkpoint procedure
+
+RisingWave periodically (every `barrier_interval_ms`) executes the following procedure:
+
+<Steps>
+  <Step title="Meta service injects barrier">
+    The `BarrierManager` on the meta node initializes a new barrier with a monotonically increasing epoch number and broadcasts it to all **source actors** across the streaming engine. For checkpoint barriers (`BARRIER_KIND_CHECKPOINT`), the data must be synchronized to shared storage.
+  </Step>
+  <Step title="Barrier propagates through the stream graph">
+    Barrier messages flow through every actor in the streaming graph according to these rules:
+
+    - **Fan-out (Dispatcher)**: The barrier is copied and sent to every downstream actor.
+    - **Fan-in (Merger / Join)**: The barrier is held until it has arrived from _all_ upstream actors. Data messages from faster upstreams are buffered. Once barriers from all upstreams have arrived, the merged barrier is forwarded. This alignment step ensures the snapshot is globally consistent.
+    - **Stateful operators**: When a barrier passes through a stateful executor (e.g., `HashAggExecutor`, `HashJoinExecutor`), the executor flushes its in-memory state changes as a write batch to the Hummock shared buffer, then forwards the barrier.
+  </Step>
+  <Step title="Compute nodes flush to shared buffer">
+    After all actors on a compute node have processed the barrier, all dirty state for the epoch is present in that node's Hummock shared buffer. The actual upload to S3 is asynchronous—stream processing continues immediately.
+  </Step>
+  <Step title="Compute node reports completion">
+    Each compute node sends a finish signal to the meta service's `BarrierManager` once its shared buffer has been flushed and SST files have been uploaded to S3.
+  </Step>
+  <Step title="Meta service commits the checkpoint">
+    After the `BarrierManager` has received finish signals from **all** compute nodes, it instructs the Hummock manager to commit the checkpoint. The `max_committed_epoch` advances, making the epoch's data visible to batch queries.
+  </Step>
+</Steps>
+
+## Epoch semantics
+
+Every barrier carries an **epoch** number. Epoch numbers are generated from machine wall-clock time combined with a serial number—they are not simple sequential integers.
+
+<Warning>
+Do not use arithmetic like `epoch - 1` or `epoch + 1` to navigate epochs. Always use the epoch values carried in barrier messages to determine the previous or next epoch boundary.
+</Warning>
+
+From a streaming executor's perspective:
+
+- Data received **before** a barrier with epoch E belongs to the **previous epoch** (E_prev).
+- The barrier signals the end of E_prev and the beginning of E.
+- The executor writes its state for E_prev to the shared buffer when it processes the barrier.
+- After processing, the executor's read and write epoch advances to E.
+
+This means: when a barrier of epoch E_new is collected by the meta service, the system can guarantee that all executors have written their states for E_prev to the shared buffer. Checkpointing of E_prev can then safely begin.
+
+## Checkpoint on storage: the shared buffer
+
+All write batches from streaming executors within an epoch land in a per-compute-node **shared buffer** before being flushed to S3.
+
+```text
+Epoch N in progress:
+  Executor A: write batch → shared buffer
+  Executor B: write batch → shared buffer
+  Executor C: write batch → shared buffer
+        │
+        ▼  (barrier of epoch N+1 collected by meta)
+  shared buffer → batch into SST file(s) → upload to S3
+        │
+        ▼
+  Hummock manager commits epoch N
+```
+
+The shared buffer provides two benefits:
+
+1. **Reduced SST count**: A single epoch can produce hundreds of write batches from individual executors. Batching them into a small number of SST files before uploading dramatically reduces L0 file pressure on the Hummock LSM tree.
+2. **Non-blocking checkpoints**: The stream processing pipeline does not pause during the S3 upload. Executors continue processing the next epoch while the previous epoch's data is uploaded in the background.
+
+The shared buffer also provides **read-after-write within epoch**: executors can read their own writes from the shared buffer without waiting for S3. The read path merges the shared buffer's in-memory data with committed SSTs.
+
+```text
+During checkpoint of epoch N:
+  Read set = committed SSTs at epoch ≤ N-1   (from S3)
+           + immutable memtables for epoch N  (from shared buffer)
+```
+
+After the checkpoint completes, the shared buffer for epoch N can be evicted and all reads for that epoch are served from the committed SSTs on S3.
+
+## Fault recovery
+
+When the meta service detects a compute node failure or an in-progress checkpoint that has not completed:
+
+<Steps>
+  <Step title="Halt barrier injection">
+    The `BarrierManager` stops injecting new barriers.
+  </Step>
+  <Step title="Determine recovery point">
+    The system reads `max_committed_epoch` from the Hummock manager. This is the last epoch for which all compute nodes successfully uploaded their SSTs. All state is consistent at this epoch.
+  </Step>
+  <Step title="Rebuild the streaming pipeline">
+    The meta service re-fragments and re-schedules all streaming jobs. If some compute nodes have failed, their actors are reassigned to healthy nodes. `BuildActorInfo` RPCs are sent to all compute nodes to reconstruct the actor graph.
+  </Step>
+  <Step title="Restore executor state">
+    Each stateful executor reads its state from Hummock at the recovery epoch. Because state was uploaded to S3 during checkpointing, it is accessible from any compute node.
+  </Step>
+  <Step title="Resume processing">
+    The `BarrierManager` injects a `BARRIER_KIND_INITIAL` barrier to synchronize all actors to the recovery epoch and resumes normal barrier injection.
+  </Step>
+</Steps>
+
+<Warning>
+Recovery performs a global rollback to `max_committed_epoch`. Any data processed after that epoch must be re-ingested from the source. Ensure your sources (Kafka, etc.) retain data for long enough to cover the expected recovery window.
+</Warning>

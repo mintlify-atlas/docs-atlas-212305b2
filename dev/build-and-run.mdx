@@ -1,0 +1,251 @@
+---
+title: 'Build and run'
+description: 'How to set up a development environment, build RisingWave, and run a local dev cluster.'
+keywords: ['build', 'run', 'development environment', 'risedev', 'cluster', 'macOS', 'Linux']
+---
+
+RiseDev is the developer tool for RisingWave. It handles building, starting, and managing dev clusters. All commands in this guide use the `./risedev` script from the repository root.
+
+## Set up the development environment
+
+<Tabs>
+  <Tab title="macOS">
+    Install dependencies using Homebrew, then install the Rust toolchain:
+
+    ```bash
+    brew install postgresql cmake protobuf tmux cyrus-sasl lld openssl@3 libomp parallel
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+    ```
+  </Tab>
+  <Tab title="Debian / Ubuntu">
+    Install dependencies using `apt`, then install the Rust toolchain:
+
+    ```bash
+    sudo apt install make build-essential cmake protobuf-compiler curl postgresql-client tmux lld pkg-config libssl-dev libsasl2-dev libblas-dev liblapack-dev libomp-dev parallel
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+    ```
+  </Tab>
+  <Tab title="Nix">
+    If you use Nix, enter the preconfigured dev shell:
+
+    ```bash
+    nix develop ./develop/nix
+    ```
+
+    All dependencies are downloaded and configured automatically. You can also use [direnv](https://github.com/direnv/direnv) to enter the shell automatically when you `cd` into the repository:
+
+    ```bash
+    direnv allow
+    ```
+
+    See [flake.nix](https://github.com/risingwavelabs/risingwave/blob/main/develop/nix/flake.nix) for details on what is included.
+  </Tab>
+</Tabs>
+
+<Warning>
+  If you encounter a CMake error when compiling third-party crates, the version installed by your package manager may be incompatible with old CMake files in those crates. Uninstall it and download the required version from the [official CMake download page](https://cmake.org/download/).
+</Warning>
+
+<Note>
+  `.cargo/config.toml` contains `rustflags` configurations such as `-Clink-arg` and `-Ctarget-feature`. These are [merged](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure) with `$HOME/.cargo/config.toml`, so check for conflicts if you have global `rustflags` configured globally (for example, a custom linker).
+</Note>
+
+### Python UDF support (optional)
+
+To build RisingWave with the Embedded Python UDF feature, install Python 3.12:
+
+<Tabs>
+  <Tab title="macOS">
+    ```bash
+    brew install python@3.12
+    ```
+  </Tab>
+  <Tab title="Debian / Ubuntu">
+    ```bash
+    sudo apt install software-properties-common
+    sudo add-apt-repository ppa:deadsnakes/ppa
+    sudo apt-get update
+    sudo apt-get install python3.12 python3.12-dev
+    ```
+  </Tab>
+</Tabs>
+
+If the default `python3` is not 3.12, set the `PYO3_PYTHON` environment variable before building:
+
+```bash
+export PYO3_PYTHON=python3.12
+```
+
+## Build the project
+
+To build all RisingWave binaries:
+
+```bash
+./risedev b  # shortcut for ./risedev build
+```
+
+<Tip>
+  If you encounter memory bottlenecks during compilation, allocate disk space as swap memory or reduce compilation parallelism:
+
+  ```bash
+  CARGO_BUILD_JOBS=2 ./risedev b
+  ```
+
+  See the [`CARGO_BUILD_JOBS` documentation](https://doc.rust-lang.org/cargo/reference/config.html#buildjobs) for details.
+</Tip>
+
+## Start a dev cluster
+
+The standard development workflow uses a full multi-process cluster managed by RiseDev:
+
+```bash
+./risedev d  # shortcut for ./risedev dev
+```
+
+The default cluster starts the following processes:
+
+- **meta-node** — cluster metadata and coordination
+- **compute-node** — stream and batch query execution
+- **frontend-node** — SQL parsing, planning, and client connections
+
+It uses an embedded volatile in-memory state storage. No data is persisted between restarts. This configuration is designed to make iteration fast during development and debugging.
+
+### Connect to the cluster
+
+Once the cluster is running, connect with `psql`:
+
+```bash
+psql -h localhost -p 4566 -d dev -U root
+```
+
+### View logs
+
+```bash
+./risedev l  # shortcut for ./risedev logs
+```
+
+Logs are written to files in the `.risingwave/log/` directory.
+
+### Stop the cluster
+
+```bash
+./risedev k  # shortcut for ./risedev kill
+```
+
+### Clean local data and logs
+
+```bash
+./risedev clean-data
+```
+
+<Note>
+  RisingWave's codebase changes frequently. Persistent data from a previous cluster may not decode correctly after an update. If you see unexpected decode errors, run `./risedev clean-data` first.
+</Note>
+
+## Run the playground (single process)
+
+If you do not need a full multi-process cluster, use the playground mode. All nodes (meta, compute, frontend) run in a single process and logs are printed to stdout:
+
+```bash
+./risedev p  # shortcut for ./risedev playground
+```
+
+You can also start it directly with `cargo`:
+
+```bash
+cargo run --bin risingwave -- playground
+```
+
+Connect to the playground the same way as the full cluster:
+
+```bash
+psql -h localhost -p 4566 -d dev -U root
+```
+
+## Configure additional components
+
+RiseDev supports several optional components. Use `./risedev configure` to download and enable them:
+
+| Component                  | Purpose                                                              |
+| -------------------------- | -------------------------------------------------------------------- |
+| Hummock (MinIO + MinIO-CLI)| Persist state data to object storage instead of in-memory           |
+| Prometheus and Grafana     | View RisingWave metrics through a built-in Grafana dashboard         |
+| Postgres / MySQL / SQLite  | Persist metadata node data to an external database                  |
+| Kafka                      | Create streaming sources from Kafka topics                           |
+| Grafana Tempo              | Distributed tracing                                                  |
+
+<Warning>
+  Running `./risedev configure` only downloads the component. To activate it, you must also update `risedev.yml` and restart the cluster.
+</Warning>
+
+### Example: enable MinIO, Prometheus, Grafana, and Kafka
+
+Edit the `default` section in `risedev.yml`:
+
+```yaml
+default:
+  - use: minio
+  - use: meta-node
+  - use: compute-node
+  - use: frontend
+  - use: prometheus
+  - use: grafana
+  - use: kafka
+    persist-data: true
+```
+
+Then start a new dev cluster:
+
+```bash
+./risedev d
+```
+
+RiseDev automatically wires components together — for example, connecting compute nodes to the configured storage backend and pointing Prometheus at the right targets.
+
+### Multiple compute nodes
+
+You can add multiple compute nodes to the cluster. See the `ci-3cn-1fe` profile in `risedev.yml` as a reference example.
+
+## Build profiles
+
+RisingWave uses Cargo profiles to control compiler settings. All profiles are defined in the root `Cargo.toml`.
+
+### Built-in profiles
+
+| Profile   | Debug info | `debug_assertions` | Performance | Build time |
+| --------- | ---------- | ------------------ | ----------- | ---------- |
+| `dev`     | Full       | `true`             | Bad         | Fastest    |
+| `release` | Full       | `false`            | Good        | Slow       |
+
+- **`dev`**: LTO fully disabled to maximize build speed. Used by default in local development.
+- **`release`**: LTO fully disabled, full debug info embedded to aid debugging in production-like environments.
+
+### Custom profiles
+
+| Profile      | Debug info     | `debug_assertions` | Performance | Build time |
+| ------------ | -------------- | ------------------ | ----------- | ---------- |
+| `production` | Full           | `false`            | Best        | Slowest    |
+| `ci-dev`     | Backtrace only | `true`             | Medium      | Fast       |
+| `ci-release` | Backtrace only | `true`             | Good        | Slow       |
+| `ci-sim`     | Backtrace only | `true`             | Medium      | Medium     |
+
+- **`production`**: Inherits from `release`. Enables aggressive LTO for maximum runtime performance. Used for distribution builds.
+- **`ci-dev`**: Inherits from `dev`. Reduces binary size and build time; enables optimizations for third-party dependencies. Used in pull-request CI pipelines.
+- **`ci-release`**: Inherits from `release`. Enables debug assertions and overflow checks to catch bugs. Used in `main` and `main-cron` CI pipelines.
+- **`ci-sim`**: Similar to `ci-dev`. Enables slight optimizations across all crates to improve performance under single-threaded madsim execution.
+
+<Note>
+  "Backtrace only" debug info supports stack traces but does not allow attaching a debugger at runtime or inspecting variables on core dumps. "Full" debug info supports both.
+</Note>
+
+By default, RiseDev uses the `dev` profile. To switch to the `release` profile, run:
+
+```bash
+./risedev configure
+```
+
+The `production`, `ci-dev`, `ci-release`, and `ci-sim` profiles are not directly selectable through RiseDev — they are used by CI pipelines.
+
+## System variables
+
+To see all configurable system variables, read `src/common/src/config.rs`. To add new variables, include them in the correct section (`[server]`, `[storage]`, etc.) of `src/config/risingwave.toml`.

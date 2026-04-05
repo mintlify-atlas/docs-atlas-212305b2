@@ -1,0 +1,260 @@
+---
+title: 'Monitoring'
+description: 'Monitor RisingWave clusters using the built-in dashboard, Prometheus metrics, and Grafana dashboards.'
+keywords: ['monitoring', 'observability', 'prometheus', 'grafana', 'metrics', 'dashboard', 'logging']
+---
+
+RisingWave exposes observability through three complementary layers: a built-in web dashboard for real-time cluster inspection, Prometheus metrics for time-series data collection, and pre-built Grafana dashboards for visualization.
+
+## Built-in dashboard
+
+The meta node starts a web dashboard automatically alongside the cluster. It is available at:
+
+```text
+http://<meta-node-host>:5691/
+```
+
+In a local development setup this is `http://127.0.0.1:5691/`.
+
+The dashboard provides a live view of:
+
+- **Streaming jobs** — all running materialized views, sinks, and sources with their current state
+- **Actors and fragments** — the physical execution units that make up each streaming job, including their fragment IDs and actor IDs
+- **Cluster nodes** — the number and type of active components (frontend, compute, compactor, meta)
+- **Barrier progress** — in-flight barriers and their completion status across the stream graph
+
+No configuration is required to access the dashboard; it starts with the meta node process.
+
+## Prometheus metrics
+
+Every RisingWave component exposes a Prometheus-compatible `/metrics` endpoint. Prometheus scrapes each endpoint at the configured interval.
+
+### Scrape configuration
+
+The following `prometheus.yaml` configuration covers a standard Docker Compose deployment. Adjust hostnames and ports to match your environment.
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus-0:9500"]
+
+  - job_name: compute
+    static_configs:
+      - targets: ["compute-node-0:1222"]
+
+  - job_name: meta
+    static_configs:
+      - targets: ["meta-node-0:1250"]
+
+  - job_name: minio
+    metrics_path: /minio/v2/metrics/cluster
+    static_configs:
+      - targets: ["minio-0:9301"]
+
+  - job_name: compactor
+    static_configs:
+      - targets: ["compactor-0:1260", "compactor-1:1261"]
+
+  - job_name: frontend
+    static_configs:
+      - targets: ["frontend-node-0:2222"]
+
+  - job_name: standalone
+    static_configs:
+      - targets: ["risingwave-standalone:1250"]
+```
+
+<Note>
+The standalone deployment exposes all component metrics through port `1250` on a single process. When running in standalone mode, use only the `standalone` scrape job.
+</Note>
+
+### Metrics categories
+
+RisingWave metrics are organized into the following categories:
+
+<AccordionGroup>
+  <Accordion title="Streaming latency">
+    Barrier latency is the primary freshness indicator. It measures the time from when a barrier is injected into all sources to when the barrier has passed through every executor in the stream graph. High barrier latency indicates either expensive processing (CPU, stateful cache misses, remote I/O) or buffer congestion.
+
+    Key metrics:
+    - `meta_barrier_duration_seconds_bucket` — histogram of end-to-end barrier latency per database
+    - `meta_barrier_send_duration_seconds_bucket` — time between scheduled and actually sent barrier
+    - `stream_barrier_inflight_duration_seconds_bucket` — time barriers spend in-flight on compute nodes
+    - `stream_barrier_sync_storage_duration_seconds_bucket` — time to sync state to object storage per barrier
+    - `all_barrier_nums` — total number of uncommitted barriers (alert threshold: 200)
+    - `in_flight_barrier_nums` — barriers currently being processed
+  </Accordion>
+
+  <Accordion title="Throughput">
+    Row and byte rates for sources, sinks, and materialized views.
+
+    Key metrics:
+    - `stream_source_output_rows_counts` — rows read per source per second
+    - `source_partition_input_bytes` — bytes read per source partition per second
+    - `stream_sink_input_row_count` — rows written to each sink per second
+    - `stream_mview_input_row_count` — rows written to each materialized view per second
+    - `stream_source_backfill_rows_counts` — rows processed during source backfill
+    - `stream_backfill_snapshot_read_row_count` — rows read from snapshot during MV backfill
+    - `frontend_query_counter_local_execution` — local batch query rate
+    - `distributed_completed_query_counter` — distributed batch query rate
+  </Accordion>
+
+  <Accordion title="Storage">
+    Object storage size and I/O throughput, plus compaction activity.
+
+    Key metrics:
+    - `storage_current_version_object_size` — bytes referenced by the current Hummock version
+    - `storage_old_version_object_size` — bytes referenced by pinned but non-current versions
+    - `storage_stale_object_size` — bytes pending deletion from object storage
+    - `storage_materialized_view_stats` — size per materialized view
+    - `object_store_read_bytes` / `object_store_write_bytes` — remote I/O throughput per component
+    - `state_store_sync_size_bucket` — checkpoint size histogram
+    - `storage_level_compact_write` — bytes written by compaction
+    - `compactor_write_build_l0_bytes` — bytes flushed from memtables to L0
+  </Accordion>
+
+  <Accordion title="Memory and compute">
+    Per-node memory usage broken down by cache region and streaming operator.
+
+    Key metrics:
+    - `process_resident_memory_bytes` — RSS memory per component per node
+    - `state_store_meta_cache_size` — metadata cache size per node
+    - `state_store_block_cache_size` — block cache size per node
+    - `uploading_memory_size` — write buffer size per node
+    - `stream_memory_usage` — memory used by streaming operators per materialized view
+    - `process_cpu_seconds_total` — CPU usage per node
+    - `process_cpu_core_num` — CPU core count per node
+    - `state_store_meta_cache_usage_ratio` — meta cache usage ratio (alert threshold: 1.1)
+    - `state_store_block_cache_usage_ratio` — block cache usage ratio (alert threshold: 1.1)
+  </Accordion>
+
+  <Accordion title="Executor cache miss ratios">
+    Stateful executor cache efficiency. High miss ratios increase S3 read amplification.
+
+    Key metrics:
+    - `stream_join_lookup_miss_count` / `stream_join_lookup_total_count` — hash join cache miss ratio
+    - `stream_agg_lookup_miss_count` / `stream_agg_lookup_total_count` — hash aggregate cache miss ratio
+    - `stream_materialize_cache_hit_count` / `stream_materialize_cache_total_count` — materialize executor cache efficiency
+    - `stream_over_window_cache_miss_count` — over-window operator cache misses
+    - `stream_temporal_join_cache_miss_count` — temporal join cache misses
+  </Accordion>
+
+  <Accordion title="Tiered disk cache">
+    Hit rates and I/O throughput for the local disk cache layer (Foyer).
+
+    Key metrics:
+    - `foyer_hybrid_op_total` — hybrid (memory + disk) cache operations
+    - `foyer_storage_op_total` — disk cache operations
+    - `foyer_memory_usage` — in-memory portion of tiered cache
+    - `foyer_storage_disk_io_bytes_total` — disk cache read/write throughput
+  </Accordion>
+</AccordionGroup>
+
+## Grafana dashboards
+
+RisingWave ships two pre-built Grafana dashboards located in `docker/dashboards/`:
+
+| File | Purpose |
+|------|---------|
+| `risingwave-user-dashboard.json` | Operator-facing overview: throughput, latency, memory, storage, CPU |
+| `risingwave-dev-dashboard.json` | Developer-facing deep-dive: barrier internals, compaction, object storage, backfill, CDC, UDFs |
+
+### Importing the dashboards
+
+<Steps>
+  <Step title="Open Grafana">
+    Navigate to your Grafana instance (default port: `3000`).
+  </Step>
+  <Step title="Configure a Prometheus data source">
+    Go to **Connections → Data sources → Add data source**, select **Prometheus**, and set the URL to your Prometheus server (for example, `http://prometheus:9500`).
+  </Step>
+  <Step title="Import the dashboard JSON">
+    Go to **Dashboards → Import**. Click **Upload dashboard JSON file** and select either `risingwave-user-dashboard.json` or `risingwave-dev-dashboard.json` from `docker/dashboards/`.
+  </Step>
+  <Step title="Select the data source">
+    In the import dialog, choose the Prometheus data source you configured in the previous step, then click **Import**.
+  </Step>
+</Steps>
+
+### Key panels to monitor
+
+**User dashboard panels (risingwave-user-dashboard.json):**
+
+| Panel | What to watch for |
+|-------|------------------|
+| **Barrier Latency** (p50/p99) | Sustained values above a few seconds indicate processing backlog |
+| **Source Throughput (rows/s)** | Drops indicate source connectivity or backpressure issues |
+| **Materialized View Throughput (rows/s)** | Low rates relative to source throughput indicate bottlenecks in the graph |
+| **Actor Output Blocking Time Ratio** | High backpressure ratio between fragments signals downstream congestion |
+| **Alerts** | Fires when system invariants are violated: too many barriers, lagging compaction, write stall, abnormal cache usage |
+| **Node Memory** | Compare RSS against provisioned memory to detect pressure |
+| **Storage Remote I/O** | Sudden read spikes often indicate cold caches or large backfills |
+
+**Dev dashboard sections (risingwave-dev-dashboard.json):**
+
+| Section | Purpose |
+|---------|---------|
+| **Cluster Essential Information** | Node counts, barrier number, recovery latency |
+| **Streaming Barrier** | Fine-grained barrier send, in-flight, and sync latencies |
+| **Hummock Tiered Cache** | Disk cache hit ratios and refill throughput |
+| **Compaction** | Compaction write amplification and task queue length |
+| **Object Storage** | Remote storage failure rate and latency |
+| **Streaming Backfill** | Progress and row rates for ongoing backfill operations |
+
+### Multi-cluster deployments
+
+The dashboard generator supports namespace and instance filtering for environments with multiple RisingWave clusters sharing a single Prometheus and Grafana instance. Use these environment variables when regenerating dashboards with `./grafana/generate.sh`:
+
+```bash
+DASHBOARD_NAMESPACE_FILTER_ENABLED=true \
+DASHBOARD_RISINGWAVE_NAME_FILTER_ENABLED=true \
+DASHBOARD_SOURCE_UID=<your-prometheus-uid> \
+DASHBOARD_UID=<your-dashboard-uid> \
+./grafana/generate.sh
+```
+
+## Logging
+
+RisingWave components are written in Rust and use `tokio-tracing` for structured logging and distributed tracing.
+
+### Default log levels
+
+| Scope | Default level |
+|-------|--------------|
+| Third-party libraries | `warn` |
+| RisingWave crates | `debug` |
+
+### Configuring log levels
+
+Set the `RUST_LOG` environment variable before starting RisingWave. The value follows the [`tracing-subscriber` `EnvFilter` format](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html).
+
+```bash
+# Show only warnings from all crates
+RUST_LOG=warn ./risingwave
+
+# Enable debug logging for specific crate
+RUST_LOG=risingwave_stream=debug ./risingwave
+
+# Enable trace-level chunk message logging for debugging streaming
+RUST_LOG=events::stream::message::chunk=trace ./risingwave
+```
+
+Log targets prefixed with `events::` are designated for debugging specific internal data flows. For example, setting `events::stream::message::chunk=trace` logs every chunk as it passes through streaming executors.
+
+### Log file locations
+
+When running with `risedev`, logs for each component are written to files under `.risingwave/log/`. When running containers, logs are written to stdout and can be collected by your container log driver.
+
+## Health check endpoints
+
+RisingWave does not expose a dedicated HTTP health endpoint. Use the following signals to determine component health:
+
+- **Prometheus scrape**: A successful scrape of `http://<host>:<metrics-port>/metrics` confirms the process is alive and accepting connections.
+- **PostgreSQL connection**: The frontend node accepts connections on port `4566` using the PostgreSQL wire protocol. A successful `SELECT 1` confirms end-to-end availability.
+- **Dashboard**: The meta node dashboard at port `5691` returns HTTP 200 when the meta node is healthy.
+- **Worker node count**: Query `SELECT * FROM rw_worker_nodes;` via SQL to confirm that the expected number of compute, frontend, and compactor nodes are registered and active.

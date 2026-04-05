@@ -1,0 +1,273 @@
+---
+title: 'Scaling'
+description: 'Scale RisingWave horizontally by adding or removing compute nodes, configure streaming parallelism, and use local disk caching to reduce object storage costs.'
+keywords: ['scaling', 'horizontal scaling', 'kubernetes', 'parallelism', 'backfill', 'elastic cache', 'compute nodes']
+---
+
+RisingWave uses a disaggregated compute and storage architecture. All persistent state is stored in object storage (S3 or S3-compatible). Compute nodes are stateless workers that can be added or removed without migrating storage data.
+
+## Architecture overview
+
+There are four types of nodes:
+
+| Node | Role |
+|------|------|
+| **Frontend** | Stateless query parser and planner; accepts PostgreSQL wire protocol on port 4566 |
+| **Compute** | Executes streaming and batch query plans |
+| **Compactor** | Runs background compaction on Hummock (the storage engine) |
+| **Meta** | Central coordinator: cluster membership, barrier management, catalog, compaction scheduling |
+
+Because state is stored in object storage and not on compute node disks, adding or removing compute nodes does not require moving data files. Parallelism changes trigger a streaming graph reschedule, which is coordinated by the meta node.
+
+## Horizontal scaling
+
+### Adding compute nodes
+
+Start a new compute node process and point it at the meta node address. The meta node detects the new worker via heartbeat and registers it as an active compute node.
+
+```bash
+risingwave compute \
+  --listen-addr 0.0.0.0:5688 \
+  --advertise-addr <new-node-ip>:5688 \
+  --meta-address http://<meta-node-ip>:5690
+```
+
+Once registered, the new node becomes available for scheduling. Existing streaming jobs are not automatically redistributed to the new node; see [parallelism configuration](#parallelism-configuration-for-streaming-jobs) below for how to expand the parallelism of running jobs.
+
+### Removing compute nodes
+
+Gracefully stop the compute node process. The meta node detects the missing heartbeat, marks the worker as unavailable, and triggers cluster recovery. During recovery, streaming actors that were running on the removed node are rescheduled to the remaining nodes. The system resumes processing from the last checkpoint.
+
+<Warning>
+Removing a node triggers cluster recovery. All streaming jobs pause briefly while actors are rescheduled and state is reloaded from the most recent checkpoint. Barrier latency spikes during this window.
+</Warning>
+
+## Dynamic scaling with Kubernetes
+
+When deploying on Kubernetes, RisingWave integrates with the Kubernetes HorizontalPodAutoscaler (HPA) and cluster autoscaler through the standard mechanisms.
+
+- **Compute nodes** are stateless pods. Pod autoscaling adds or removes compute pods without data migration.
+- **The meta node** coordinates rescheduling automatically when the number of registered compute workers changes.
+- **Adaptive parallelism** (described below) allows streaming jobs to expand or contract in proportion to the number of available CPU cores across the cluster.
+
+For multi-cluster Prometheus and Grafana monitoring in Kubernetes, use the `DASHBOARD_NAMESPACE_FILTER_ENABLED` and `DASHBOARD_RISINGWAVE_NAME_FILTER_ENABLED` environment variables when generating dashboards. See the [monitoring documentation](/operations/monitoring) for details.
+
+## Parallelism configuration for streaming jobs
+
+RisingWave exposes fine-grained session variables to control how many parallel instances (actors) each streaming job uses, and how those instances adapt when the cluster size changes.
+
+### Configuration hierarchy
+
+```text
+streaming_parallelism           (global default)
+└── streaming_parallelism_for_<type>  (per-type override)
+
+streaming_parallelism_strategy  (global adaptive strategy)
+└── streaming_parallelism_strategy_for_<type>  (per-type strategy)
+```
+
+Where `<type>` is one of: `table`, `materialized_view`, `index`, `source`, `sink`, `backfill`.
+
+### Initial parallelism
+
+`streaming_parallelism` controls the number of parallel instances created when a streaming job starts.
+
+```sql
+-- Fixed parallelism of 8 for all streaming jobs
+SET streaming_parallelism = 8;
+
+-- Adaptive: the system chooses based on cluster size
+SET streaming_parallelism = 'adaptive';
+```
+
+Type-specific overrides take precedence over the global setting:
+
+```sql
+-- Cap source parallelism at 4, let MVs use adaptive
+SET streaming_parallelism_for_source = 4;
+SET streaming_parallelism_for_materialized_view = 'adaptive';
+```
+
+### Adaptive parallelism strategies
+
+When `streaming_parallelism` is set to `adaptive`, the strategy variable controls how the system responds to cluster size changes:
+
+| Strategy | Behavior |
+|----------|----------|
+| `AUTO` or `FULL` | Use all available parallelism in the cluster |
+| `BOUNDED(n)` | Cap parallelism at `n`; uses fewer if the cluster is smaller |
+| `RATIO(r)` | Use a ratio of available parallelism, rounded down |
+
+```sql
+-- Cap materialized view parallelism at 16
+SET streaming_parallelism_strategy = 'BOUNDED(16)';
+
+-- Use 50% of cluster parallelism for materialized views
+SET streaming_parallelism_strategy_for_materialized_view = 'RATIO(0.5)';
+
+-- Use full cluster parallelism for sinks
+SET streaming_parallelism_strategy_for_sink = 'FULL';
+```
+
+### Per-type defaults
+
+Sources and tables default to `BOUNDED(4)` to avoid overwhelming external systems and limit initial resource consumption. Materialized views, indexes, and sinks default to the global strategy.
+
+```sql
+-- Sources and tables: BOUNDED(4) by default (no explicit configuration needed)
+
+-- Override source strategy if your source can handle more parallelism
+SET streaming_parallelism_strategy_for_source = 'BOUNDED(8)';
+```
+
+### Maximum parallelism limit
+
+`streaming_max_parallelism` sets the virtual node count, which determines the maximum parallelism a job can ever use. This value cannot be changed after materialized views are created.
+
+```sql
+-- Default is 256; only change this before creating any materialized views
+SET streaming_max_parallelism = 256;
+```
+
+<Warning>
+`streaming_max_parallelism` affects range scan performance: higher values may degrade scan performance. Use the default of 256 unless you have a specific requirement.
+</Warning>
+
+### Viewing current settings
+
+```sql
+-- Check current parallelism settings
+SHOW streaming_parallelism;
+SHOW streaming_parallelism_strategy;
+SHOW streaming_parallelism_for_source;
+SHOW streaming_parallelism_strategy_for_materialized_view;
+
+-- View actual parallelism of running streaming jobs
+SELECT * FROM rw_streaming_parallelism;
+```
+
+### System-level strategy
+
+Superusers can set the default adaptive strategy at the system level:
+
+```sql
+ALTER SYSTEM SET adaptive_parallelism_strategy = 'AUTO';
+```
+
+This is the default used when `streaming_parallelism_strategy = 'default'`.
+
+## Elastic disk cache
+
+RisingWave's storage engine (Hummock) caches SSTable blocks and metadata in memory. To reduce object storage read costs and improve cache capacity, you can configure a local disk cache tier using local SSD or EBS volumes.
+
+The disk cache is backed by [Foyer](https://github.com/foyer-rs/foyer) and is configured in the `[storage.data_file_cache]` and `[storage.meta_file_cache]` sections of the configuration file.
+
+### Data file cache
+
+```toml
+[storage.data_file_cache]
+dir = "/data/rw-cache"   # path to a local disk directory
+capacity_mb = 51200      # total disk capacity (50 GB)
+file_capacity_mb = 64    # size of each individual cache file
+flushers = 4             # parallel flush threads
+reclaimers = 4           # parallel reclaim threads
+insert_rate_limit_mb = 0 # 0 = no limit; set to throttle write I/O (MB/s)
+compression = "None"     # or "Zstd" for compressed cache files
+```
+
+### Metadata file cache
+
+```toml
+[storage.meta_file_cache]
+dir = "/data/rw-meta-cache"
+capacity_mb = 1024
+file_capacity_mb = 64
+flushers = 4
+reclaimers = 4
+insert_rate_limit_mb = 0
+compression = "None"
+```
+
+### I/O throttling
+
+Each cache section has a `throttle` sub-table to limit IOPS and throughput:
+
+```toml
+[storage.data_file_cache.throttle]
+write_iops = 100000
+read_iops  = 100000
+write_throughput = 1073741824   # bytes/s (1 GB/s)
+read_throughput  = 1073741824
+```
+
+<Tip>
+On instances with high-throughput NVMe SSDs (such as AWS `i3` or `i4i` families), set `capacity_mb` to a significant fraction of the available disk to maximize cache hit rates and reduce S3 GET request costs.
+</Tip>
+
+## Memory configuration
+
+Compute node memory is consumed by three regions:
+
+| Region | Metric | Description |
+|--------|--------|-------------|
+| Block cache | `state_store_block_cache_size` | In-memory SSTable block cache |
+| Meta cache | `state_store_meta_cache_size` | In-memory SSTable metadata cache |
+| Write buffer | `uploading_memory_size` | Memtable data awaiting flush to S3 |
+
+Alerts fire when the block or meta cache usage ratio exceeds 1.1 (110% of expected), or when the upload buffer is above 70% of its limit (indicating imminent spill).
+
+Configure cache sizes in `[storage.cache]` within the configuration file:
+
+```toml
+[storage.cache]
+block_cache_capacity_mb = 1024
+meta_cache_capacity_mb  = 128
+```
+
+Monitor the `state_store_uploading_memory_usage_ratio` metric to detect write buffer pressure before it causes spill or backpressure.
+
+## Backfill when scaling
+
+When a new materialized view is created on top of an existing table or materialized view, RisingWave uses a **backfill** process to merge historical snapshot data with the live update stream — without pausing the rest of the streaming graph.
+
+### How backfill works
+
+1. RisingWave reads historical data from the upstream snapshot in one epoch while simultaneously receiving live updates from the stream.
+2. Updates that fall outside the already-scanned key range are buffered (or directly applied if they exceed the backfill frontier).
+3. Once the snapshot scan is complete, the backfill executor transitions to pure streaming mode.
+
+### ArrangementBackfill and scaling independence
+
+The current backfill implementation (`ArrangementBackfill`) stores per-vnode progress in the state store. This allows the backfill fragment to be scaled independently of its upstream fragment using a `HashDispatcher`.
+
+When the cluster is scaled out during a backfill:
+- New actors are assigned a disjoint set of virtual nodes.
+- Each actor resumes from the checkpointed progress of its assigned vnodes.
+- No data is re-read for vnodes that have already been fully backfilled.
+
+<Note>
+The older `NoShuffleBackfill` implementation does not support independent scaling. It must be co-located with its upstream fragment. The `ArrangementBackfill` is the default for new materialized views on tables and other MVs.
+</Note>
+
+### Monitoring backfill progress
+
+The user dashboard includes a **Streaming** section with the following panels:
+
+- **Source Backfill Throughput (rows/s)** — `stream_source_backfill_rows_counts`
+- **Backfill Throughput (rows/s)** — `stream_backfill_snapshot_read_row_count` (snapshot reads) and `stream_backfill_upstream_output_row_count` (live stream rows)
+
+The dev dashboard **Streaming Backfill** section provides additional detail.
+
+## Scale to zero considerations
+
+RisingWave does not natively pause streaming jobs when all compute nodes are removed. If you scale compute nodes to zero:
+
+- The meta node continues running and maintains cluster state.
+- In-flight barriers cannot be collected; the system stalls waiting for compute nodes to acknowledge barriers.
+- When compute nodes are restored, the meta node triggers cluster recovery and streaming jobs resume from the last committed checkpoint.
+
+For cost-optimized environments where workloads are bursty, consider:
+
+1. Keeping at least one compute node running to maintain barrier progress.
+2. Scaling down to a single small compute node during idle periods rather than scaling to zero.
+3. Using `BOUNDED(n)` adaptive strategies so that parallelism automatically contracts as nodes are removed and expands as they are added.

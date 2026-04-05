@@ -1,0 +1,64 @@
+---
+title: "Welcome to RisingWave"
+description: "The distributed streaming database engineered for simplicity and cost efficiency in real-time stream processing and management."
+---
+
+RisingWave is an enterprise-grade distributed streaming database with a **PostgreSQL-compatible SQL interface** that makes it simple to ingest, process, and manage real-time event data. It combines ultra-low-latency stream processing with native Apache Iceberg™ support for open lakehouse architectures.
+
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Get RisingWave running in 60 seconds with a working streaming pipeline
+  </Card>
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    Understand the distributed components and execution model
+  </Card>
+  <Card title="Core Concepts" icon="layer-group" href="/concepts/materialized-views">
+    Learn about materialized views, streaming engine, and state store
+  </Card>
+  <Card title="Connectors" icon="plug" href="/connectors/sources">
+    Connect to Kafka, PostgreSQL CDC, MySQL CDC, Kinesis, and 50+ more
+  </Card>
+</CardGroup>
+
+## What is RisingWave?
+
+RisingWave ingests millions of events per second, continuously joins and analyzes live streams with historical data, serves ad-hoc queries at low latency, and manages data in Apache Iceberg™ tables — all through a familiar SQL interface.
+
+<CardGroup cols={2}>
+  <Card title="Streaming ingestion" icon="bolt">
+    Ingest from Kafka, Kinesis, Pulsar, CDC sources with sub-100ms end-to-end freshness
+  </Card>
+  <Card title="Materialized views" icon="table">
+    Define SQL queries that automatically update as new data arrives
+  </Card>
+  <Card title="Iceberg native" icon="database">
+    First-class Apache Iceberg™ support — host your own catalog, read and write Iceberg tables
+  </Card>
+  <Card title="PostgreSQL compatible" icon="elephant">
+    Connect with psql, JDBC, or any Postgres-compatible tool — no new clients needed
+  </Card>
+</CardGroup>
+
+## Use cases
+
+RisingWave excels at:
+
+- **Live dashboards** — Sub-second data freshness for stock trading, sports betting, and IoT monitoring
+- **Monitoring and alerting** — Fraud detection, anomaly detection, and operational alerting
+- **Real-time data enrichment** — Enrich streaming data with historical context before delivering downstream
+- **Feature engineering** — Transform batch and streaming data into ML features with unified SQL
+- **Iceberg lakehouses** — Stream data continuously into Apache Iceberg™ tables for open analytics
+
+## Deployment options
+
+<CardGroup cols={3}>
+  <Card title="Standalone (Local)" icon="laptop" href="/quickstart">
+    One-line install for local development and testing
+  </Card>
+  <Card title="Docker Compose" icon="docker" href="/deploy/docker-compose">
+    Multi-node cluster with Docker Compose for evaluation
+  </Card>
+  <Card title="Kubernetes" icon="dharmachakra" href="/deploy/kubernetes">
+    Production-grade deployment with Helm or the Kubernetes Operator
+  </Card>
+</CardGroup>

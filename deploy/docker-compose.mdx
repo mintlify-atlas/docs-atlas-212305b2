@@ -1,0 +1,326 @@
+---
+title: Deploy with Docker Compose
+description: Run RisingWave on a single node using Docker Compose.
+---
+
+Docker Compose is the fastest way to get a RisingWave cluster running on a single machine. It starts all required components—including storage, metadata, and monitoring—with a single command.
+
+<Warning>
+Docker Compose deployments run on a single node. For multi-node production deployments, use the [Kubernetes](/deploy/kubernetes) guide or [RisingWave Cloud](https://cloud.risingwave.com).
+</Warning>
+
+## Prerequisites
+
+- **Docker Engine** 20.10 or later
+- **Docker Compose** v2.0 or later (`docker compose` plugin, not the legacy `docker-compose` binary)
+- At least **32 GB RAM** available to Docker (the default standalone configuration reserves 28 GB for the RisingWave container)
+- The `docker` directory from the [RisingWave repository](https://github.com/risingwavelabs/risingwave/tree/main/docker)
+
+## Quick start: playground mode
+
+Playground mode starts a single container with no persistence. Use it only for experimentation—all data is lost when the container stops.
+
+```bash
+docker run -it --pull=always \
+  -p 4566:4566 \
+  -p 5691:5691 \
+  ghcr.io/risingwavelabs/risingwave:latest playground
+```
+
+## Standalone cluster with MinIO
+
+The default `docker-compose.yml` starts RisingWave in **standalone mode** (all components in one process) backed by a local MinIO instance for object storage and PostgreSQL for metadata.
+
+<Steps>
+
+### Clone the repository and enter the docker directory
+
+```bash
+git clone https://github.com/risingwavelabs/risingwave.git
+cd risingwave/docker
+```
+
+### Pull the latest image
+
+```bash
+docker pull risingwavelabs/risingwave:v2.7.1
+```
+
+### Start the cluster
+
+```bash
+docker compose up -d
+```
+
+### Verify all services are healthy
+
+```bash
+docker compose ps
+```
+
+All containers should reach the `healthy` state within 30 seconds.
+
+### Connect with psql
+
+```bash
+psql -h localhost -p 4566 -d dev -U root
+```
+
+</Steps>
+
+## Cluster components
+
+The default `docker-compose.yml` starts the following services:
+
+| Service | Container name | Ports (host:container) | Description |
+|---|---|---|---|
+| RisingWave (standalone) | `risingwave-standalone` | `4566:4566`, `5690:5690`, `5691:5691`, `1250:1250` | All-in-one process: meta, compute, frontend, compactor |
+| PostgreSQL | `postgres-0` | `8432:5432` | Metadata backend |
+| MinIO | `minio-0` | `9301:9301`, `9400:9400` | Object storage (S3-compatible) |
+| Prometheus | `prometheus-0` | `9500:9500` | Metrics collection |
+| Grafana | `grafana-0` | `3001:3001` | Metrics visualization |
+| Redpanda | `message_queue` | `9092:9092`, `29092:29092`, `9644:9644`, `8081:8081` | Kafka-compatible message queue for sources |
+
+### Port reference
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| `4566` | PostgreSQL wire | SQL client connections (psql, JDBC, etc.) |
+| `5690` | gRPC | Meta node service |
+| `5691` | HTTP | Web dashboard |
+| `5688` | gRPC | Compute node service |
+| `6660` | HTTP | Compactor service |
+| `1250` | HTTP | Prometheus metrics endpoint |
+| `9301` | HTTP | MinIO S3 API |
+| `9400` | HTTP | MinIO web console |
+| `9500` | HTTP | Prometheus web UI |
+| `3001` | HTTP | Grafana web UI |
+
+## Distributed mode
+
+For a multi-process deployment on a single host (meta-node, compute-node, frontend-node, and compactor as separate containers), use the distributed compose file:
+
+```bash
+docker compose -f docker-compose-distributed.yml up -d
+```
+
+This file starts each RisingWave component as its own container:
+
+| Service | Container name | Port |
+|---|---|---|
+| Meta node | `meta-node-0` | `5690` (meta), `5691` (dashboard) |
+| Compute node | `compute-node-0` | `5688` |
+| Frontend node | `frontend-node-0` | `4566` |
+| Compactor | `compactor-0` | `6660` |
+
+Memory limits in distributed mode: `meta-node-0` and `frontend-node-0` are each capped at 2 GB; `compute-node-0` is capped at 26 GB.
+
+## Storage backends
+
+<Tabs>
+  <Tab title="MinIO (default)">
+    The default `docker-compose.yml` uses a locally managed MinIO instance. MinIO credentials are set inside the compose file:
+
+    ```yaml
+    MINIO_ROOT_USER: hummockadmin
+    MINIO_ROOT_PASSWORD: hummockadmin
+    ```
+
+    The state store URL passed to the meta node is:
+
+    ```
+    hummock+minio://hummockadmin:hummockadmin@minio-0:9301/hummock001
+    ```
+
+    Data is stored in the `hummock001` bucket inside the `minio-0` Docker volume.
+  </Tab>
+
+  <Tab title="Amazon S3">
+    Use `docker-compose-with-s3.yml` to store state in an S3 bucket.
+
+    **Step 1.** Fill in your credentials in `aws.env`:
+
+    ```bash
+    # aws.env
+    AWS_REGION=us-east-1
+    AWS_ACCESS_KEY_ID=your_access_key
+    AWS_SECRET_ACCESS_KEY=your_secret_key
+
+    # Optional: only needed for S3-compatible endpoints (e.g. Tencent COS)
+    # RW_S3_ENDPOINT=your_endpoint
+    ```
+
+    **Step 2.** Set your bucket name in the compose file. Find the `--state-store` flag in `docker-compose-with-s3.yml` and replace `<bucket-name>`:
+
+    ```yaml
+    --state-store hummock+s3://<bucket-name>
+    ```
+
+    **Step 3.** Start the cluster:
+
+    ```bash
+    docker compose -f docker-compose-with-s3.yml up -d
+    ```
+
+    The cluster reads credentials from `aws.env` via `env_file`. The `minio-0` service is not started in this configuration.
+  </Tab>
+
+  <Tab title="Google Cloud Storage">
+    Use `docker-compose-with-gcs.yml` and configure credentials in `multiple_object_storage.env`:
+
+    ```bash
+    # multiple_object_storage.env
+    # Base64-encoded content of your service account JSON key:
+    # cat your_credentials.json | base64 -w 0
+    GOOGLE_APPLICATION_CREDENTIALS=your_credentials_json_content
+    ```
+
+    Set the GCS bucket name in `docker-compose-with-gcs.yml`:
+
+    ```yaml
+    --state-store hummock+gcs://<bucket-name>
+    ```
+
+    Then start:
+
+    ```bash
+    docker compose -f docker-compose-with-gcs.yml up -d
+    ```
+  </Tab>
+
+  <Tab title="Azure Blob Storage">
+    Use `docker-compose-with-azblob.yml` and configure credentials in `multiple_object_storage.env`:
+
+    ```bash
+    # multiple_object_storage.env
+    AZBLOB_ENDPOINT=https://<your_account>.blob.core.windows.net
+    AZBLOB_ACCOUNT_NAME=your_account_name
+    AZBLOB_ACCOUNT_KEY=your_account_key
+    ```
+
+    Set the container name in `docker-compose-with-azblob.yml`:
+
+    ```yaml
+    --state-store hummock+azblob://<container_name>
+    ```
+
+    Then start:
+
+    ```bash
+    docker compose -f docker-compose-with-azblob.yml up -d
+    ```
+  </Tab>
+</Tabs>
+
+## Memory configuration
+
+<Warning>
+Incorrect memory settings are the most common cause of OOM errors. Configure these values before running in any environment where the default 28 GB limit is not available.
+</Warning>
+
+The standalone process runs meta, compute, frontend, and compactor sub-processes. Each sub-process has its own memory budget. The following table shows tested configurations:
+
+| Container memory limit (`resources.limits.memory`) | `compute-opts.total-memory-bytes` | `frontend-opts.frontend-total-memory-bytes` | `compactor-opts.compactor-total-memory-bytes` | `compute-opts.memory-manager-target-bytes` |
+|---|---|---|---|---|
+| 8 GiB | 6 GiB | 1 GiB | 1 GiB | 5.6 GiB |
+| 14 GiB | 10 GiB | 2 GiB | 2 GiB | 9.8 GiB |
+| 28 GiB (default) | 20 GiB | 4 GiB | 4 GiB | 20.8 GiB |
+| 58 GiB | 46 GiB | 6 GiB | 6 GiB | 44.8 GiB |
+
+Edit these values in the `command` section of the `risingwave-standalone` service:
+
+```yaml
+services:
+  risingwave-standalone:
+    command: "standalone
+      --compute-opts=\"
+        --total-memory-bytes 21474836480
+        --memory-manager-target-bytes 22333829939\"
+      --frontend-opts=\"
+        --frontend-total-memory-bytes=4294967296\"
+      --compactor-opts=\"
+        --compactor-total-memory-bytes=4294967296\""
+    deploy:
+      resources:
+        limits:
+          memory: 28G
+        reservations:
+          memory: 28G
+```
+
+## Connecting to RisingWave
+
+After the cluster is healthy, connect using any PostgreSQL-compatible client on port `4566`:
+
+```bash
+# Using psql
+psql -h localhost -p 4566 -d dev -U root
+
+# Run a quick smoke test
+psql -h localhost -p 4566 -d dev -U root -c "SELECT version();"
+```
+
+The web dashboard is available at [http://localhost:5691](http://localhost:5691). Grafana metrics are at [http://localhost:3001](http://localhost:3001).
+
+## Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `RW_IMAGE` | `risingwavelabs/risingwave:v2.7.1` | Docker image to use for all RisingWave containers |
+| `ENABLE_TELEMETRY` | `true` | Whether to send anonymous usage telemetry to RisingWave Labs |
+| `RW_TELEMETRY_TYPE` | `docker-compose` | Telemetry source label |
+| `RW_SECRET_STORE_PRIVATE_KEY_HEX` | `0123456789abcdef0123456789abcdef` | Private key for the secret store. **Change this in production.** |
+| `RW_LICENSE_KEY` | _(empty)_ | Enterprise license key |
+
+Set these variables in a `.env` file next to `docker-compose.yml`, or export them in your shell before running `docker compose up`.
+
+## Custom configuration
+
+Mount a `risingwave.toml` file into the container to override default settings. The compose file already mounts `./risingwave.toml` (the file in the `docker/` directory) to `/risingwave.toml` inside each container:
+
+```yaml
+volumes:
+  - "./risingwave.toml:/risingwave.toml"
+```
+
+The file is empty by default. Populate it with any options from `src/config/example.toml`. See [Configuration](/deploy/configuration) for details.
+
+## Stopping and cleaning up
+
+<Tabs>
+  <Tab title="Stop (keep data)">
+    ```bash
+    docker compose down
+    ```
+
+    Docker volumes (`postgres-0`, `minio-0`, `grafana-0`, `prometheus-0`, `message_queue`) are preserved. Restarting with `docker compose up -d` resumes from the same state.
+  </Tab>
+
+  <Tab title="Stop and delete all data">
+    ```bash
+    docker compose down -v
+    ```
+
+    The `-v` flag removes all named volumes, permanently deleting all stored data and metadata.
+  </Tab>
+</Tabs>
+
+## Troubleshooting
+
+**MinIO storage full (macOS / Docker Desktop)**
+
+```text
+Error { code: "XMinioStorageFull", message: "Storage backend has reached its minimum free drive threshold..." }
+```
+
+Docker Desktop on macOS stores all container data inside a hypervisor disk image with a default size cap. Increase the limit in **Docker Desktop → Preferences → Resources → Disk image size**, or remove unused images and containers.
+
+**Container stays unhealthy**
+
+Check logs for a specific service:
+
+```bash
+docker compose logs risingwave-standalone --tail 100
+```
+
+Common causes: insufficient memory reserved for Docker, a port already in use on the host, or MinIO failing to initialize before RisingWave starts.

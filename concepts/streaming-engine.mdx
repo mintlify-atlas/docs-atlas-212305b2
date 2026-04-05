@@ -1,0 +1,157 @@
+---
+title: "Streaming engine"
+description: "How RisingWave's actor-based streaming engine builds, parallelizes, and fault-tolerates continuous query pipelines."
+keywords: ["streaming engine", "actor model", "executors", "barriers", "checkpoint", "fault tolerance", "parallelism"]
+---
+
+The RisingWave streaming engine is responsible for continuously maintaining materialized views, sinks, and indexes as new data arrives. It is built around three core principles:
+
+- **Actor model based execution** — each unit of computation reacts to its own message channel with no shared mutable state between actors.
+- **Shared cloud storage for state** — all streaming state is kept in S3-compatible object storage (Hummock), enabling elastic scaling and fast recovery.
+- **Everything is a table, everything is a state** — every internal object is managed through the catalog and updated through a unified, consistency-guaranteed pipeline.
+
+## Architecture
+
+The streaming engine spans three sets of nodes.
+
+<CardGroup cols={3}>
+  <Card title="Frontend" icon="browser">
+    Accepts SQL from clients via the PostgreSQL wire protocol, parses queries, and produces logical stream plans.
+  </Card>
+  <Card title="Compute nodes" icon="server">
+    Host long-running actors that execute streaming operators. Each compute node reads and writes its own portion of data in the shared state store.
+  </Card>
+  <Card title="Meta service" icon="sitemap">
+    Maintains all metadata and catalog information, coordinates checkpoints, manages the Hummock version chain, and drives the cluster recovery process.
+  </Card>
+</CardGroup>
+
+## Building a streaming pipeline from `CREATE MATERIALIZED VIEW`
+
+When RisingWave receives a `CREATE MATERIALIZED VIEW` statement, the streaming pipeline is built in four steps.
+
+<Steps>
+  <Step title="Stream planning">
+    The **streaming planner** at the frontend translates the SQL query into a logical stream plan—a tree of logical operators (scan, filter, join, aggregate, and so on) that encode the dataflow.
+  </Step>
+  <Step title="Fragmentation">
+    The **stream fragmenter** on the meta service breaks the logical plan into **stream fragments**. Each fragment holds a subset of operators. Fragments that can be parallelized are duplicated to create multiple actors for data-parallel execution.
+  </Step>
+  <Step title="Scheduling">
+    The meta service distributes fragments across compute nodes and instructs each node to instantiate its local actors.
+  </Step>
+  <Step title="Initialization">
+    The meta service broadcasts a start signal. All compute nodes begin serving their portion of the streaming pipeline.
+  </Step>
+</Steps>
+
+## Stream fragments and parallelism
+
+A **stream fragment** is a partial subgraph of the stream plan. Each fragment can be replicated into many **actors** for data parallelism. For example, a hash-aggregation fragment is typically replicated once per compute-node core, with each replica responsible for a disjoint subset of group keys.
+
+Parallelism is configured through session variables.
+
+```sql
+-- Use adaptive parallelism (scales with cluster size)
+SET streaming_parallelism = 'adaptive';
+
+-- Cap materialized-view parallelism at half the cluster
+SET streaming_parallelism_strategy_for_materialized_view = 'RATIO(0.5)';
+
+-- Fix source parallelism to 4 actors
+SET streaming_parallelism_for_source = 4;
+```
+
+The maximum parallelism for a streaming job is controlled by `streaming_max_parallelism` (default 256), which sets the virtual node count and cannot be changed after the job is created.
+
+## Actors, executors, and message flow
+
+### Actors
+
+An **actor** is the minimal schedulable unit—there is no parallelism inside a single actor. Each actor is an asynchronous task driven by Tokio's async runtime. An actor consists of:
+
+- **Merger (optional)** — merges messages from multiple upstream actors into one ordered channel, and aligns barrier messages for checkpointing.
+- **Executor chain** — a sequence of executors, each implementing one relational operator.
+- **Dispatcher (optional)** — routes output messages to downstream actors using a strategy such as hash-shuffle or broadcast.
+
+Messages between actors on the same compute node travel through in-process channels. Messages crossing compute nodes travel through an exchange service backed by gRPC.
+
+### Executors and the change propagation framework
+
+An **executor** is the basic unit of incremental computation. RisingWave's algorithmic core is the **change propagation framework**: each executor receives a stream of row-level changes (inserts, updates, deletes), computes the corresponding change to its output, and forwards that delta downstream.
+
+Because every executor is compositional—it only needs to produce a correct delta given a correct input delta—the framework supports arbitrary SQL queries by chaining executors together. The leaf executors correspond to base tables or sources; the root executor corresponds to the materialized view output.
+
+Key executor types include:
+
+| Executor | Responsibility |
+|---|---|
+| `SourceExecutor` | Reads from a streaming source (Kafka, CDC, etc.) |
+| `FilterExecutor` | Drops rows that do not match a predicate |
+| `HashJoinExecutor` | Maintains hash-table state for stream–stream joins |
+| `HashAggExecutor` | Maintains per-group aggregation state |
+| `MaterializeExecutor` | Writes committed deltas into the state store |
+
+The `HashAggExecutor` maintains four components per aggregation group: the `AggCall` definitions (e.g., `SUM(v1)`, `COUNT(v2)`), per-group `AggState`, an `AggGroup` cache, and persisted state tables. Value-type aggregations write a single row per group to the intermediate state table; input-tracking aggregations (such as non-append-only `MIN`/`MAX`) maintain a separate materialized-input state table.
+
+## Barrier-based checkpoint mechanism
+
+RisingWave uses a **Chandy-Lamport style consistent snapshot algorithm** implemented with **barriers**.
+
+<Steps>
+  <Step title="Barrier injection">
+    The meta service periodically generates a barrier (every `barrier_interval_ms` milliseconds) and broadcasts it to all source actors across the streaming graph.
+  </Step>
+  <Step title="Barrier propagation">
+    Each barrier flows through the operator graph along with data messages.
+    - **Fan-out operators** (dispatchers) copy the barrier to every downstream.
+    - **Fan-in operators** (mergers, joins) collect barriers from all upstreams before emitting a single barrier downstream, which aligns the computation across parallel paths.
+    - **Stateful operators** flush their dirty state to the local shared buffer when the barrier passes through them.
+  </Step>
+  <Step title="Shared buffer flush">
+    Once all dirty state on a compute node has been written to the local shared buffer, the node sends a finish signal to the meta service. Write batches from multiple operators on the same node are compacted into a single SSTable file before uploading to S3, reducing the number of Level-0 files.
+  </Step>
+  <Step title="Checkpoint commit">
+    After receiving finish signals from all compute nodes, the meta service instructs the Hummock manager to commit the checkpoint. The new epoch becomes the latest consistent snapshot visible to queries.
+  </Step>
+</Steps>
+
+<Info>
+The checkpoint procedure does not block stream processing. Actors continue consuming and producing messages while the shared buffer is flushed asynchronously in the background.
+</Info>
+
+Each barrier corresponds to an **epoch**. Epoch numbers are generated from machine time combined with a serial number—they are not simple monotonic integers, so you cannot assume `epoch_n - 1` is the previous epoch.
+
+## Fault tolerance and recovery
+
+When a compute node fails or an in-progress checkpoint is interrupted, the meta service detects the failure and triggers a **global recovery process**:
+
+1. The streaming pipeline is torn down across all nodes.
+2. Actors are re-scheduled and the pipeline is rebuilt from the stream plan.
+3. Each stateful executor reads its state from the **latest completed checkpoint** on S3 and resumes processing from the corresponding epoch.
+
+Because all state lives in shared S3 storage, recovery does not require data migration between nodes. RisingWave restores from system failures within seconds.
+
+<Warning>
+Any data processed after the last committed checkpoint epoch is re-processed after recovery. The system guarantees exactly-once semantics at the checkpoint granularity: every input message is reflected in the output exactly once after a full checkpoint cycle completes.
+</Warning>
+
+## Parallelism configuration reference
+
+```sql
+-- View current parallelism settings
+SHOW streaming_parallelism;
+SHOW streaming_parallelism_strategy;
+SHOW streaming_parallelism_for_materialized_view;
+
+-- Inspect actual parallelism of running jobs
+SELECT * FROM rw_streaming_parallelism;
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `streaming_parallelism` | `adaptive` | Global default for all streaming jobs |
+| `streaming_parallelism_for_materialized_view` | `default` | MV-specific override |
+| `streaming_parallelism_strategy` | `default` | Adaptive strategy (AUTO, FULL, BOUNDED(n), RATIO(r)) |
+| `streaming_parallelism_strategy_for_source` | `BOUNDED(4)` | Source-specific strategy |
+| `streaming_max_parallelism` | `256` | Maximum virtual node count (immutable after MV creation) |

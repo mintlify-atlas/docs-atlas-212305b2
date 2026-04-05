@@ -1,0 +1,238 @@
+---
+title: "Data model and encoding"
+description: "RisingWave logical data types, in-memory columnar encoding, on-disk row encoding in Hummock, and the Protobuf definitions that wire them together."
+keywords: ["data model", "encoding", "data types", "stream chunk", "row encoding", "memcomparable", "protobuf", "hummock", "columnar"]
+---
+
+RisingWave uses a relational data model with support for semi-structured types. Data is encoded differently depending on whether it is in memory (columnar, for vectorized execution) or on disk (key-value, in Hummock). This page describes both encodings and the Protobuf definitions that connect them.
+
+Source files:
+- Logical types: `src/common/src/types/`
+- In-memory arrays: `src/common/src/array/`
+- On-disk encoding utilities: `src/utils/memcomparable/`, `src/utils/value-encoding/`
+
+## Logical data types
+
+RisingWave's type system is defined in `proto/data.proto` as `DataType`.
+
+### Primitive types
+
+| SQL type | Internal name | Width |
+|---|---|---|
+| `BOOLEAN` | `BOOLEAN` | 1 bit (stored as byte) |
+| `SMALLINT` | `INT16` | 16 bits |
+| `INT` | `INT32` | 32 bits |
+| `BIGINT` | `INT64` | 64 bits |
+| `REAL` | `FLOAT` | 32-bit IEEE 754 |
+| `DOUBLE PRECISION` | `DOUBLE` | 64-bit IEEE 754 |
+| `NUMERIC` | `DECIMAL` | Variable precision decimal |
+| `VARCHAR` | `VARCHAR` | Variable-length UTF-8 string |
+| `BYTEA` | `BYTEA` | Variable-length byte array |
+| `JSONB` | `JSONB` | JSON binary |
+| `DATE` | `DATE` | Calendar date |
+| `TIME` | `TIME` | Time of day |
+| `TIMESTAMP` | `TIMESTAMP` | Date + time without timezone |
+| `TIMESTAMP WITH TIME ZONE` | `TIMESTAMPTZ` | Date + time with timezone |
+| `INTERVAL` | `INTERVAL` | Duration (months + days + microseconds) |
+| `SERIAL` | `SERIAL` | Auto-incrementing integer |
+
+`INTERVAL` is stored as three fields:
+
+```protobuf
+// proto/data.proto
+message Interval {
+  int32 months = 1;
+  int32 days   = 2;
+  int64 usecs  = 3;  // microseconds
+}
+```
+
+### Composite types
+
+| Type | Description |
+|---|---|
+| `STRUCT` | A named, strongly-typed record with a fixed list of fields. Equivalent to a row type. |
+| `LIST` (array) | A variable-length homogeneous list of values. E.g., `ARRAY<INTEGER>`. |
+| `MAP` | A map from key type to value type. |
+| `VECTOR` | A fixed-length vector of floats, used for similarity search. |
+
+### Nullability and primary keys
+
+All columns are implicitly nullable. `NULL` values represent missing or unknown fields.
+
+- **Tables** created by users have an implicit auto-generated row-id column as their primary key.
+- **Materialized views** derive their primary key from the query. For example, the primary key of a `GROUP BY x1, x2` aggregation MV is `(x1, x2)`.
+
+### DataType protobuf definition
+
+```protobuf
+// proto/data.proto
+message DataType {
+  enum TypeName {
+    TYPE_UNSPECIFIED = 0;
+    INT16   = 1;  INT32  = 2;  INT64   = 3;
+    FLOAT   = 4;  DOUBLE = 5;  BOOLEAN = 6;
+    VARCHAR = 7;  DECIMAL = 8;
+    TIME    = 9;  TIMESTAMP = 10; INTERVAL = 11;
+    DATE    = 12; TIMESTAMPTZ = 13;
+    STRUCT  = 15; LIST = 16;
+    BYTEA   = 17; JSONB = 18; SERIAL = 19;
+    INT256  = 20; MAP  = 21; VECTOR = 22;
+  }
+
+  TypeName type_name = 1;
+  uint32 precision   = 2;  // for DECIMAL, TIME, TIMESTAMP, VECTOR
+  uint32 scale       = 3;  // for DECIMAL
+  bool is_nullable   = 4;
+  IntervalType interval_type = 5;
+  // For STRUCT: all field types. For LIST: single element type.
+  repeated DataType field_type  = 6;
+  repeated string   field_names = 7;
+  repeated int32    field_ids   = 8;  // for schema evolution in STRUCTs
+}
+```
+
+## In-memory encoding
+
+Source: `src/common/src/array/`
+
+In-memory data is encoded in **columnar arrays** for vectorized execution. Each column is an array of fixed or variable-length values.
+
+For variable-length types (e.g., `VARCHAR`, `BYTEA`), the column stores:
+- A byte buffer containing all encoded values concatenated.
+- An offset array marking the start position of each value in the byte buffer.
+
+### DataChunk
+
+A `DataChunk` is the fundamental batch unit for batch query execution. It contains:
+- Multiple column arrays (one per column in the schema).
+- A **visibility array** (bitmap) marking each row as visible or invisible. Invisible rows are logically deleted without physically removing data from the arrays, which avoids shifting array contents during filtering.
+
+```text
+DataChunk:
+┌──────────────┬──────────────┬──────────────┬──────────────────┐
+│  col_0 array │  col_1 array │  col_N array │ visibility bitmap│
+└──────────────┴──────────────┴──────────────┴──────────────────┘
+```
+
+### StreamChunk
+
+A `StreamChunk` extends `DataChunk` with an `ops` column for streaming execution:
+
+```text
+StreamChunk:
+┌──────────┬──────────────┬──────────────┬──────────────────┐
+│ ops array│  col_0 array │  col_N array │ visibility bitmap│
+└──────────┴──────────────┴──────────────┴──────────────────┘
+```
+
+The `ops` column marks the operation for each row:
+
+| Op | Meaning |
+|---|---|
+| `Insert` | A new row was inserted. |
+| `Delete` | An existing row was deleted. |
+| `UpdateDelete` | The before-image of an updated row (paired with `UpdateInsert`). |
+| `UpdateInsert` | The after-image of an updated row (paired with `UpdateDelete`). |
+
+Updates are represented as a delete-insert pair so that downstream operators can process changes incrementally without needing to compare old and new values.
+
+### Array types in protobuf
+
+The wire format for arrays is defined in `proto/data.proto`:
+
+```protobuf
+enum ArrayType {
+  UNSPECIFIED = 0;
+  INT16 = 1;  INT32 = 2;  INT64 = 3;
+  FLOAT32 = 4; FLOAT64 = 5; UTF8 = 6;
+  BOOL = 7;   DECIMAL = 8;
+  DATE = 9;   TIME = 10;  TIMESTAMP = 11; TIMESTAMPTZ = 19;
+  INTERVAL = 12; STRUCT = 13; LIST = 14;
+  BYTEA = 15; JSONB = 16; SERIAL = 17; INT256 = 18;
+  MAP = 20;   VECTOR = 21;
+}
+```
+
+## On-disk encoding
+
+Source: `src/utils/memcomparable/`, `src/utils/value-encoding/`
+
+RisingWave stores all user data in Hummock, its cloud-native KV state store. Tables, materialized views, and internal streaming operator checkpoints are encoded as key-value entries.
+
+### Row format
+
+Every row is encoded as a set of key-value pairs in Hummock, where each cell (one column value of one row) is a separate KV entry:
+
+```text
+Key   = table_id | primary_key_columns (memcomparable encoded)
+Value = non-key column values (value encoded)
+```
+
+`NULL` values are **omitted** from storage. When reading a key that has no corresponding value entry, the field is treated as `NULL`.
+
+```text
+Row encoding in Hummock:
+┌─────────────────────────────────┬───────────────────────────────────┐
+│  Key (memcomparable encoded)    │  Value (value encoded)            │
+│  table_id + pk_col_1 + pk_col_N │  non_pk_col_1 + ... + non_pk_colM │
+└─────────────────────────────────┴───────────────────────────────────┘
+```
+
+### Key encoding: `memcomparable`
+
+Key columns must be encoded such that the **lexicographic order of the encoded bytes matches the semantic order of the original values**. This property is essential because Hummock uses byte-level comparison to sort and scan key-value pairs.
+
+Requirements for `memcomparable` encoding:
+
+- **Integers**: Encoded in big-endian. The sign bit is flipped so that negative integers sort before positive ones correctly (two's complement ordering does not preserve sort order for signed integers when bytes are compared lexicographically).
+- **Strings**: Encoded as UTF-8 bytes followed by a null terminator, with special escaping to handle embedded null bytes.
+- **Decimals, timestamps, intervals**: Encoded to preserve their natural ordering.
+- **Composite keys**: Multiple columns are concatenated in their declaration order. Each column's encoding must be self-delimiting or fixed-width so that boundaries between columns can be determined.
+- **NULL ordering**: `NULL` values are encoded to sort before or after non-null values depending on the SQL `NULLS FIRST` / `NULLS LAST` specification.
+
+### Value encoding
+
+Value columns (non-key columns) do not need to preserve sort order. They use a simpler, more compact encoding that is optimized for space efficiency rather than comparability. This encoding is used in `src/utils/value-encoding/`.
+
+### Key design decisions
+
+<CardGroup cols={2}>
+  <Card title="Memcomparable for keys" icon="arrow-up-a-z">
+    Using byte-comparable key encoding allows Hummock to sort and range-scan rows using simple byte comparison, without deserializing keys. This is critical for scan performance.
+  </Card>
+  <Card title="Value encoding for non-keys" icon="database">
+    Non-key columns use a compact value encoding because they are only ever deserialized (not compared), so sort-order preservation is unnecessary overhead.
+  </Card>
+  <Card title="NULL omission" icon="circle-minus">
+    Omitting NULL values from storage saves space for sparse tables. Reads treat missing entries as NULL, matching standard SQL semantics.
+  </Card>
+  <Card title="Visibility bitmap" icon="eye">
+    The visibility bitmap in DataChunk and StreamChunk allows filtering rows without physically compacting arrays, reducing memory allocation and copy overhead during execution.
+  </Card>
+</CardGroup>
+
+## Stream key vs. storage primary key
+
+RisingWave distinguishes two kinds of keys:
+
+**Stream key**: The set of columns that uniquely identifies a record in the data stream. It is used by dispatchers (hash partitioning) and mergers. It may be a superset of the minimal identifying columns—for example, group keys are often included to specify distribution.
+
+**Storage primary key (pk)**: The key used to store records in Hummock. It may differ from the SQL primary key when ordering properties are required. For example:
+
+```sql
+CREATE TABLE t1 (id BIGINT PRIMARY KEY, i BIGINT);
+CREATE MATERIALIZED VIEW mv1 AS SELECT id, i FROM t1 ORDER BY i, id;
+```
+
+The storage primary key for `mv1` is `(i, id)` rather than just `(id)`, because the `ORDER BY i, id` clause requires that records are physically stored in `(i, id)` order in Hummock. This ensures that range scans over the MV return rows in the correct order without a separate sort step.
+
+```text
+StreamMaterialize {
+  columns:     [id, i],
+  stream_key:  [id],
+  pk_columns:  [i, id],   // storage pk preserves ORDER BY
+}
+```
+
+Source: `src/common/src/types/`, `src/utils/memcomparable/`

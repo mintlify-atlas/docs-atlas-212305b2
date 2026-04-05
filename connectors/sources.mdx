@@ -1,0 +1,627 @@
+---
+title: 'Streaming sources'
+description: 'Connect RisingWave to external streaming systems using CREATE SOURCE or CREATE TABLE with a connector.'
+keywords: ['source', 'kafka', 'kinesis', 'pulsar', 'cdc', 's3', 'nats', 'mqtt', 'pubsub']
+---
+
+RisingWave ingests data from external systems through sources. A source can be defined with `CREATE SOURCE` (schema-only, no storage) or `CREATE TABLE ... WITH (connector = ...)` (stores data in RisingWave). Downstream materialized views subscribe to sources to process data continuously.
+
+<CardGroup cols={3}>
+  <Card title="Kafka" icon="rotate" href="#kafka">
+    High-throughput event streaming
+  </Card>
+  <Card title="Kinesis" icon="aws" href="#kinesis">
+    AWS managed streams
+  </Card>
+  <Card title="Pulsar" icon="bolt" href="#pulsar">
+    Multi-tenant messaging
+  </Card>
+  <Card title="PostgreSQL CDC" icon="database" href="#postgresql-cdc">
+    Direct change data capture
+  </Card>
+  <Card title="MySQL CDC" icon="database" href="#mysql-cdc">
+    Direct change data capture
+  </Card>
+  <Card title="S3 / Blob / GCS" icon="cloud" href="#object-storage-sources">
+    Batch file ingestion
+  </Card>
+</CardGroup>
+
+## CREATE SOURCE syntax
+
+```sql
+CREATE SOURCE source_name (
+    column_name data_type,
+    ...
+)
+WITH (
+    connector = '<connector_name>',
+    <option_key> = '<option_value>',
+    ...
+)
+FORMAT <format> ENCODE <encoding> [( <encode_option> = '<value>', ... )];
+```
+
+To create a source that also stores data:
+
+```sql
+CREATE TABLE table_name (
+    column_name data_type,
+    ...
+    PRIMARY KEY (column_name)
+)
+WITH (
+    connector = '<connector_name>',
+    <option_key> = '<option_value>',
+    ...
+)
+FORMAT <format> ENCODE <encoding>;
+```
+
+### Supported FORMAT and ENCODE combinations
+
+| FORMAT | ENCODE | Description |
+|--------|--------|-------------|
+| `PLAIN` | `JSON` | Newline-delimited JSON |
+| `PLAIN` | `AVRO` | Avro with Schema Registry |
+| `PLAIN` | `PROTOBUF` | Protobuf with descriptor file or Schema Registry |
+| `PLAIN` | `CSV` | Comma-separated values |
+| `PLAIN` | `BYTES` | Raw bytes |
+| `UPSERT` | `JSON` | Keyed JSON messages with upsert semantics |
+| `UPSERT` | `AVRO` | Keyed Avro messages with upsert semantics |
+| `DEBEZIUM` | `JSON` | Debezium change events in JSON |
+| `DEBEZIUM` | `AVRO` | Debezium change events in Avro |
+| `DEBEZIUM_MONGO` | `JSON` | Debezium MongoDB change events |
+| `MAXWELL` | `JSON` | Maxwell CDC format |
+| `CANAL` | `JSON` | Canal CDC format |
+
+---
+
+## Kafka
+
+The Kafka source is the most commonly used source in RisingWave. Each parallelism worker reads from one or more partitions.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'kafka'` |
+| `properties.bootstrap.server` | Comma-separated list of broker addresses (e.g. `broker1:9092,broker2:9092`) |
+| `topic` | Kafka topic name to consume from |
+
+### Optional WITH options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `scan.startup.mode` | `'latest'` | Where to start reading. Values: `earliest`, `latest`, `timestamp_millis` |
+| `scan.startup.timestamp.millis` | — | Epoch timestamp in milliseconds. Required when `scan.startup.mode = 'timestamp_millis'` |
+| `group.id.prefix` | `'rw-consumer'` | Prefix for the Kafka consumer group ID |
+| `properties.security.protocol` | — | Security protocol: `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, or `SASL_SSL` |
+| `properties.sasl.mechanism` | — | SASL mechanism: `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `GSSAPI`, `AWS_MSK_IAM` |
+| `properties.sasl.username` | — | SASL username for PLAIN/SCRAM |
+| `properties.sasl.password` | — | SASL password for PLAIN/SCRAM |
+| `properties.ssl.ca.location` | — | Path to CA certificate file |
+| `properties.ssl.certificate.location` | — | Path to client certificate file (PEM) |
+| `properties.ssl.key.location` | — | Path to client private key file (PEM) |
+
+<Note>
+`properties.bootstrap.server` accepts the alias `kafka.brokers` and `topic` accepts the alias `kafka.topic` for backwards compatibility.
+</Note>
+
+### Examples
+
+<Tabs>
+  <Tab title="JSON">
+    ```sql
+    CREATE SOURCE user_events (
+        user_id   BIGINT,
+        action    VARCHAR,
+        ts        TIMESTAMPTZ
+    )
+    WITH (
+        connector                    = 'kafka',
+        properties.bootstrap.server  = 'broker1:9092,broker2:9092',
+        topic                        = 'user-events',
+        scan.startup.mode            = 'earliest'
+    )
+    FORMAT PLAIN ENCODE JSON;
+    ```
+  </Tab>
+  <Tab title="Avro (Schema Registry)">
+    ```sql
+    CREATE TABLE items (
+        PRIMARY KEY (id)
+    )
+    WITH (
+        connector                    = 'kafka',
+        properties.bootstrap.server  = 'message_queue:29092',
+        topic                        = 'ua1'
+    )
+    FORMAT UPSERT ENCODE AVRO (
+        schema.registry = 'http://schema-registry:8081'
+    );
+    ```
+  </Tab>
+  <Tab title="Protobuf">
+    ```sql
+    CREATE SOURCE orders (
+        order_id  INT,
+        amount    DOUBLE PRECISION
+    )
+    WITH (
+        connector                    = 'kafka',
+        properties.bootstrap.server  = 'broker1:9092',
+        topic                        = 'orders-proto',
+        scan.startup.mode            = 'earliest'
+    )
+    FORMAT PLAIN ENCODE PROTOBUF (
+        schema.registry     = 'http://schema-registry:8081',
+        message             = 'com.example.Order'
+    );
+    ```
+  </Tab>
+  <Tab title="SASL/SSL">
+    ```sql
+    CREATE SOURCE secure_events (
+        event_id  BIGINT,
+        payload   VARCHAR
+    )
+    WITH (
+        connector                                = 'kafka',
+        properties.bootstrap.server              = 'broker1:9092',
+        topic                                    = 'secure-events',
+        scan.startup.mode                        = 'earliest',
+        properties.security.protocol             = 'SASL_SSL',
+        properties.sasl.mechanism                = 'PLAIN',
+        properties.sasl.username                 = 'myuser',
+        properties.sasl.password                 = 'mypassword',
+        properties.ssl.ca.location               = '/certs/ca.pem'
+    )
+    FORMAT PLAIN ENCODE JSON;
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Kinesis
+
+Amazon Kinesis Data Streams source.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'kinesis'` |
+| `stream` | Kinesis stream name (alias: `kinesis.stream.name`) |
+| `aws.region` | AWS region of the stream (alias: `kinesis.stream.region`) |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `scan.startup.mode` | `earliest`, `latest`, or `timestamp_millis` |
+| `scan.startup.timestamp.millis` | Epoch timestamp in milliseconds |
+| `aws.credentials.access_key_id` | AWS access key ID |
+| `aws.credentials.secret_access_key` | AWS secret access key |
+| `aws.credentials.role.arn` | IAM role ARN to assume |
+| `endpoint` | Custom endpoint URL (e.g. for LocalStack) |
+
+### Example
+
+```sql
+CREATE SOURCE ad_impression (
+    bid_id              BIGINT,
+    ad_id               BIGINT,
+    impression_timestamp TIMESTAMPTZ
+)
+INCLUDE key
+INCLUDE partition
+INCLUDE offset
+INCLUDE timestamp
+INCLUDE payload
+WITH (
+    connector                        = 'kinesis',
+    stream                           = 'ad-impression',
+    aws.region                       = 'us-east-1',
+    scan.startup.mode                = 'earliest',
+    aws.credentials.access_key_id    = 'AKIAIOSFODNN7EXAMPLE',
+    aws.credentials.secret_access_key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+---
+
+## Pulsar
+
+Apache Pulsar source.
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'pulsar'` |
+| `topic` | Pulsar topic (alias: `pulsar.topic`) |
+| `service.url` | Pulsar service URL (alias: `pulsar.service.url`) |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `scan.startup.mode` | `earliest` or `latest` |
+| `scan.startup.timestamp.millis` | Epoch timestamp in milliseconds |
+| `auth.token` | JWT token for Pulsar token authentication |
+
+### Example
+
+```sql
+CREATE SOURCE twitter (
+    data   JSONB,
+    author JSONB
+)
+WITH (
+    connector        = 'pulsar',
+    topic            = 'twitter',
+    service.url      = 'pulsar://message_queue:6650',
+    scan.startup.mode = 'earliest'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+---
+
+## PostgreSQL CDC
+
+Use the `postgres-cdc` connector to read change events directly from a PostgreSQL replication slot. This does not require an external Debezium deployment.
+
+<Info>
+For the Debezium-based approach (CDC events routed through Kafka), see the [CDC documentation](/connectors/cdc).
+</Info>
+
+### Prerequisites
+
+Enable logical replication in PostgreSQL:
+
+```sql
+-- postgresql.conf
+wal_level = logical
+
+-- Grant replication access
+ALTER ROLE myuser REPLICATION LOGIN;
+
+-- Set replica identity so UPDATE/DELETE events include full row data
+ALTER TABLE my_table REPLICA IDENTITY FULL;
+```
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'postgres-cdc'` |
+| `hostname` | PostgreSQL host |
+| `port` | PostgreSQL port (default `5432`) |
+| `username` | Database user with replication privilege |
+| `password` | User password |
+| `database.name` | Name of the database |
+| `table.name` | Name of the source table |
+| `slot.name` | Replication slot name (must be unique per table) |
+
+### Optional WITH options
+
+| Option | Description |
+|--------|-------------|
+| `schema.name` | Schema name (default `public`) |
+
+### Example
+
+```sql
+CREATE SECRET postgres_pwd WITH (backend = 'meta') AS '123456';
+
+CREATE TABLE person (
+    id            INT,
+    name          VARCHAR,
+    email_address VARCHAR,
+    credit_card   VARCHAR,
+    city          VARCHAR,
+    PRIMARY KEY (id)
+)
+WITH (
+    connector     = 'postgres-cdc',
+    hostname      = 'postgres',
+    port          = '5432',
+    username      = 'myuser',
+    password      = SECRET postgres_pwd,
+    database.name = 'mydb',
+    schema.name   = 'public',
+    table.name    = 'person',
+    slot.name     = 'person_slot'
+);
+```
+
+---
+
+## MySQL CDC
+
+Use the `mysql-cdc` connector to read binlog events directly from MySQL. This does not require an external Debezium deployment.
+
+### Prerequisites
+
+Enable the binary log in MySQL:
+
+```ini
+# my.cnf
+[mysqld]
+log_bin           = mysql-bin
+binlog_format     = ROW
+binlog_row_image  = FULL
+server-id         = 1
+```
+
+Grant the required privileges:
+
+```sql
+GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT
+    ON *.* TO 'myuser'@'%';
+```
+
+### Required WITH options
+
+| Option | Description |
+|--------|-------------|
+| `connector` | Must be `'mysql-cdc'` |
+| `hostname` | MySQL host |
+| `port` | MySQL port (default `3306`) |
+| `username` | MySQL user |
+| `password` | User password |
+| `database.name` | Name of the database |
+| `server.id` | A unique numeric server ID for the RisingWave consumer |
+
+### Example: shared source with multiple tables
+
+```sql
+CREATE SECRET mysql_pwd WITH (backend = 'meta') AS '123456';
+
+-- Create a shared source that connects to the database
+CREATE SOURCE mysql_mydb WITH (
+    connector     = 'mysql-cdc',
+    hostname      = 'mysql',
+    port          = '3306',
+    username      = 'root',
+    password      = SECRET mysql_pwd,
+    database.name = 'mydb',
+    server.id     = '2'
+);
+
+-- Create individual tables that read from specific MySQL tables
+CREATE TABLE lineitem_rw (
+    L_ORDERKEY     BIGINT,
+    L_PARTKEY      BIGINT,
+    L_SUPPKEY      BIGINT,
+    L_LINENUMBER   BIGINT,
+    L_QUANTITY     DECIMAL,
+    L_EXTENDEDPRICE DECIMAL,
+    L_DISCOUNT     DECIMAL,
+    L_TAX          DECIMAL,
+    L_RETURNFLAG   VARCHAR,
+    L_LINESTATUS   VARCHAR,
+    L_SHIPDATE     DATE,
+    L_COMMITDATE   DATE,
+    L_RECEIPTDATE  DATE,
+    L_SHIPINSTRUCT VARCHAR,
+    L_SHIPMODE     VARCHAR,
+    L_COMMENT      VARCHAR,
+    PRIMARY KEY (L_ORDERKEY, L_LINENUMBER)
+)
+FROM mysql_mydb TABLE 'mydb.lineitem';
+```
+
+---
+
+## Additional sources
+
+### Google Pub/Sub
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | `'google_pubsub'` |
+| `pubsub.subscription` | Yes | Subscription name to consume from |
+| `pubsub.credentials` | No | JSON string of the service account credentials |
+| `pubsub.emulator_host` | No | Connect to a Pub/Sub emulator |
+| `pubsub.start_offset.nanos` | No | Start at a specific publish timestamp (nanoseconds) |
+| `pubsub.start_snapshot` | No | Start from a named Pub/Sub snapshot |
+
+```sql
+CREATE SOURCE pubsub_orders (
+    order_id  INT,
+    amount    DOUBLE PRECISION
+)
+WITH (
+    connector          = 'google_pubsub',
+    pubsub.subscription = 'projects/my-project/subscriptions/orders-sub',
+    pubsub.credentials  = '{"type":"service_account",...}'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+### NATS
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | `'nats'` |
+| `server_url` | Yes | NATS server URL (e.g. `nats-server:4222`) |
+| `subject` | Yes | NATS subject to subscribe to |
+| `stream` | Yes | JetStream stream name |
+| `connect_mode` | Yes | Authentication mode: `plain`, `user_password`, `credential`, `nkey`, or `jwt` |
+| `consumer.durable_name` | Yes | Durable consumer name |
+| `scan.startup.mode` | No | `earliest` or `latest` |
+| `allow_create_stream` | No | Automatically create the JetStream stream if missing |
+
+```sql
+CREATE TABLE live_stream_metrics (
+    client_ip   VARCHAR,
+    user_agent  VARCHAR,
+    user_id     VARCHAR,
+    room_id     VARCHAR,
+    video_bps   BIGINT,
+    report_timestamp TIMESTAMPTZ
+)
+INCLUDE partition
+INCLUDE offset
+INCLUDE payload
+WITH (
+    connector            = 'nats',
+    server_url           = 'nats-server:4222',
+    subject              = 'live_stream_metrics',
+    stream               = 'risingwave',
+    connect_mode         = 'plain',
+    allow_create_stream  = 'true',
+    consumer.durable_name = 'consumer1'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+### MQTT
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | `'mqtt'` |
+| `url` | Yes | Broker URL prefixed with `tcp://`, `mqtt://`, `ssl://`, or `mqtts://` |
+| `topic` | Yes | Topic to subscribe to (supports wildcards, e.g. `/sensors/#`) |
+| `qos` | No | QoS level: `at_most_once`, `at_least_once`, or `exactly_once` |
+| `username` | No | Broker username |
+| `password` | No | Broker password |
+| `tls.ca` | No | Path to CA certificate for TLS |
+
+```sql
+CREATE TABLE mqtt_source_table (
+    id   INTEGER,
+    name VARCHAR
+)
+WITH (
+    connector       = 'mqtt',
+    url             = 'tcp://mqtt-server',
+    topic           = 'sensors/#',
+    qos             = 'at_least_once'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+### S3
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | `'s3'` or `'s3_v2'` |
+| `s3.bucket_name` | Yes | S3 bucket to read from |
+| `s3.region_name` | Yes | AWS region |
+| `s3.credentials.access` | No | AWS access key ID |
+| `s3.credentials.secret` | No | AWS secret access key |
+| `s3.endpoint_url` | No | Custom S3-compatible endpoint |
+| `match_pattern` | No | Glob pattern to filter files in the bucket |
+
+```sql
+CREATE SOURCE ad_click (
+    bid_id            BIGINT,
+    click_timestamp   TIMESTAMPTZ
+)
+WITH (
+    connector          = 's3',
+    s3.region_name     = 'us-east-1',
+    s3.bucket_name     = 'ad-click',
+    s3.credentials.access = 'AKIAIOSFODNN7EXAMPLE',
+    s3.credentials.secret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+### Azure Blob Storage
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | `'azblob'` |
+| `azblob.container_name` | Yes | Azure Blob container name |
+| `azblob.endpoint_url` | Yes | Azure Blob endpoint URL |
+| `azblob.credentials.account_name` | No | Storage account name |
+| `azblob.credentials.account_key` | No | Storage account key |
+| `match_pattern` | No | Glob pattern to filter blobs |
+
+```sql
+CREATE SOURCE blob_events (
+    event_id  BIGINT,
+    payload   VARCHAR
+)
+WITH (
+    connector                       = 'azblob',
+    azblob.container_name           = 'events-container',
+    azblob.endpoint_url             = 'https://myaccount.blob.core.windows.net',
+    azblob.credentials.account_name = 'myaccount',
+    azblob.credentials.account_key  = 'base64encodedkey=='
+)
+FORMAT PLAIN ENCODE JSON;
+```
+
+---
+
+## Shared sources vs regular sources
+
+A **regular source** (`CREATE SOURCE`) defines schema and connection metadata but holds no data in RisingWave. Multiple materialized views can reference the same source, but each MV creates its own independent consumer.
+
+A **shared source** allows a single underlying connection (e.g., one Kafka consumer group or one MySQL CDC connection) to be shared across multiple downstream tables. This is the recommended approach for CDC connectors.
+
+```sql
+-- Shared MySQL CDC source: one connection handles multiple tables
+CREATE SOURCE mysql_mydb WITH (
+    connector     = 'mysql-cdc',
+    hostname      = 'mysql',
+    port          = '3306',
+    username      = 'root',
+    password      = '123456',
+    database.name = 'mydb',
+    server.id     = '1'
+);
+
+-- Each table declares its schema and references the shared source
+CREATE TABLE orders (
+    order_id  INT,
+    customer  VARCHAR,
+    amount    DECIMAL,
+    PRIMARY KEY (order_id)
+)
+FROM mysql_mydb TABLE 'mydb.orders';
+
+CREATE TABLE products (
+    product_id INT,
+    name       VARCHAR,
+    price      DECIMAL,
+    PRIMARY KEY (product_id)
+)
+FROM mysql_mydb TABLE 'mydb.products';
+```
+
+<Tip>
+For Kafka, you can enable shared source mode by setting `SET streaming_use_shared_source = true`. This allows a single Kafka consumer to serve multiple downstream materialized views on the same topic.
+</Tip>
+
+---
+
+## Including message metadata
+
+RisingWave can expose connector-level metadata as columns using `INCLUDE`:
+
+```sql
+CREATE SOURCE events (
+    payload VARCHAR
+)
+INCLUDE key        AS message_key
+INCLUDE partition  AS kafka_partition
+INCLUDE offset     AS kafka_offset
+INCLUDE timestamp  AS event_time
+INCLUDE payload    AS raw_payload
+WITH (
+    connector                   = 'kafka',
+    properties.bootstrap.server = 'broker:9092',
+    topic                       = 'events',
+    scan.startup.mode           = 'earliest'
+)
+FORMAT PLAIN ENCODE JSON;
+```

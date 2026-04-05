@@ -1,0 +1,113 @@
+---
+title: 'Developer guide'
+description: 'Everything you need to start contributing to RisingWave, a Postgres-compatible distributed streaming database.'
+keywords: ['RisingWave', 'contributing', 'developer guide', 'codebase', 'open source']
+---
+
+Welcome to the RisingWave developer guide. This guide is for contributors who want to build, test, and extend RisingWave. If you are looking for user-facing documentation, refer to the main RisingWave docs instead.
+
+Before making code changes, read through this guide to understand the development workflow, codebase layout, and contribution process.
+
+## Prerequisites
+
+You will need the following to contribute to RisingWave:
+
+- **Rust toolchain** — install via `rustup` (see [Build and run](/dev/build-and-run) for exact commands)
+- **System dependencies** — compiler toolchain, `cmake`, `protobuf`, `postgresql-client`, `tmux`, and others depending on your OS
+- **Git** — for cloning the repository and submitting pull requests
+- A GitHub account to open issues and pull requests
+
+## Codebase structure
+
+The repository is organized as a Cargo workspace. The main source code lives in the `src/` directory. Key top-level directories are:
+
+| Directory    | Contents                                          |
+| ------------ | ------------------------------------------------- |
+| `src/`       | All kernel crates (see below)                     |
+| `e2e_test/`  | End-to-end sqllogictest test cases                |
+| `docker/`    | Dockerfiles for building and running RisingWave   |
+| `docs/`      | Design documentation and this developer guide     |
+| `dashboard/` | RisingWave web dashboard                          |
+| `ci/`        | CI pipeline scripts (Buildkite and GitHub Actions)|
+
+### Key crates in `src/`
+
+Almost all components of RisingWave are written in Rust and split into separate crates:
+
+<CardGroup cols={2}>
+  <Card title="frontend" icon="circle-nodes">
+    SQL query planner and scheduler. Parses SQL, produces logical and physical plans, and dispatches queries to batch or stream executors.
+  </Card>
+  <Card title="stream" icon="wave-square">
+    Streaming compute engine. Implements stream operators, state management, and incremental computation over data streams.
+  </Card>
+  <Card title="batch" icon="layer-group">
+    Batch compute engine for queries against materialized views and tables.
+  </Card>
+  <Card title="storage" icon="database">
+    Cloud-native storage engine (Hummock). Manages state persistence, compaction, and reads from object storage.
+  </Card>
+  <Card title="meta" icon="server">
+    Meta service. Manages cluster metadata, catalog, scheduling, and coordination between nodes.
+  </Card>
+  <Card title="connector" icon="plug">
+    Source and sink connectors. Integrates with external systems such as Kafka, PostgreSQL, and MySQL.
+  </Card>
+  <Card title="cmd / cmd_all" icon="terminal">
+    All binary entry points. `cmd_all` contains the all-in-one `risingwave` binary used in the playground mode.
+  </Card>
+  <Card title="risedevtool" icon="wrench">
+    The `risedev` developer tool used to build, start, and manage dev clusters.
+  </Card>
+</CardGroup>
+
+Additional supporting crates include:
+
+- **`config`** — default server configurations
+- **`prost`** — generated protobuf Rust code (gRPC and message definitions)
+- **`utils`** — independent utility crates shared across components
+
+<Tip>
+  You can read crate-level documentation for implementation details at the [rustdoc site](https://risingwavelabs.github.io/risingwave/rustdoc), or generate and read it locally with:
+
+  ```bash
+  ./risedev doc
+  ```
+</Tip>
+
+## Communication channels
+
+<CardGroup cols={2}>
+  <Card title="GitHub Discussions" icon="comments" href="https://github.com/risingwavelabs/risingwave/discussions">
+    Search existing discussions or start a new one for questions, design proposals, and general topics.
+  </Card>
+  <Card title="Community Slack" icon="slack" href="https://risingwave.com/slack">
+    Join the RisingWave Community channel on Slack for real-time questions and discussion. Use the invitation link to join.
+  </Card>
+</CardGroup>
+
+To report bugs, open a [GitHub issue](https://github.com/risingwavelabs/risingwave/issues/new/choose).
+
+## Contribution guidelines
+
+Before submitting code changes, read the [contribution guidelines](https://risingwavelabs.github.io/risingwave/contributing.html). They cover:
+
+- How to find issues to work on (`good first issue` label)
+- Pull request title conventions (conventional commits)
+- How to ask for code review
+- Signing the Contributor License Agreement (CLA)
+- Cherry-picking fixes to release candidate branches
+
+## Design documentation
+
+Before making significant changes, read the design docs to understand how RisingWave is architected. Key resources:
+
+- **[docs/README.md](https://github.com/risingwavelabs/risingwave/blob/main/docs/README.md)** — index of all design documents in the repository
+- **[Streaming overview](https://github.com/risingwavelabs/risingwave/blob/main/docs/streaming-overview.md)** — how the stream compute engine works
+- **[State store overview](https://github.com/risingwavelabs/risingwave/blob/main/docs/state-store-overview.md)** — the Hummock storage engine
+- **[Meta service](https://github.com/risingwavelabs/risingwave/blob/main/docs/meta-service.md)** — cluster metadata and coordination
+- **[Rustdoc](https://risingwavelabs.github.io/risingwave/rustdoc)** — crate-level API and implementation documentation
+
+<Note>
+  The `src/README.md` file in the repository contains additional details about the crate layout and design patterns used throughout RisingWave, including how to work with macros using `cargo expand`.
+</Note>

@@ -1,0 +1,215 @@
+---
+title: 'Testing'
+description: 'How to run lints, unit tests, end-to-end tests, fuzzing, simulation tests, and backwards compatibility tests for RisingWave.'
+keywords: ['testing', 'unit tests', 'e2e tests', 'sqllogictest', 'madsim', 'simulation', 'fuzzing', 'lint']
+---
+
+Before submitting a pull request, fully test your code changes and run the required checks. The RisingWave CI enforces these checks on every code modification.
+
+## Lints and checks
+
+RisingWave requires all code to pass `fmt`, `clippy`, import sort, and `hakari` checks. First install the required tools, then run all checks:
+
+```bash
+./risedev install-tools  # install required tools for checks and unit tests
+./risedev c              # shortcut for ./risedev check
+```
+
+## Unit and integration tests
+
+RiseDev runs unit tests with [cargo-nextest](https://nexte.st/). To run all unit tests:
+
+```bash
+./risedev test  # shortcut for ./risedev t
+```
+
+**Guidelines for writing tests:**
+
+- Use [expect_test](https://github.com/rust-analyzer/expect-test) to write data-driven tests that can automatically update expected output.
+- Write new tests as *integration tests* (in `tests/` directories) rather than *unit tests* (inline in `src/`).
+- Place integration tests under `tests/integration_tests/*.rs`, not directly under `tests/*.rs`. See [Delete Cargo Integration Tests](https://matklad.github.io/2021/02/27/delete-cargo-integration-tests.html) and [#9878](https://github.com/risingwavelabs/risingwave/issues/9878) for the rationale.
+
+## Planner tests
+
+RisingWave's SQL frontend has planner tests that verify query plan output. Run them with:
+
+```bash
+./risedev run-planner-test [name]
+```
+
+To update expected output after intentional plan changes:
+
+```bash
+./risedev do-apply-planner-test  # or: ./risedev dapt
+```
+
+## End-to-end tests
+
+RisingWave uses [sqllogictest-rs](https://github.com/risinglightdb/sqllogictest-rs) for end-to-end tests. Test cases are written in `.slt` format and live in the `e2e_test/` directory. Refer to the [`.slt` test file format cookbook](https://github.com/risinglightdb/sqllogictest-rs#slt-test-file-format-cookbook) for syntax reference.
+
+<Steps>
+  <Step title="Start a dev cluster">
+    End-to-end tests require a running cluster. Start one with:
+
+    ```bash
+    ./risedev d
+    ```
+  </Step>
+  <Step title="Run the tests">
+    Choose a command based on which component you are developing:
+
+    ```bash
+    # run all streaming tests
+    ./risedev slt-streaming -p 4566 -d dev -j 1
+
+    # run all batch tests
+    ./risedev slt-batch -p 4566 -d dev -j 1
+
+    # run both streaming and batch tests
+    ./risedev slt-all -p 4566 -d dev -j 1
+    ```
+
+    <Note>
+      The `-j 1` flag creates a separate database for each test case. This prevents a failed test case from leaving objects that interfere with subsequent tests.
+    </Note>
+
+    To run specific test files instead of the full suite:
+
+    ```bash
+    # run a single test file
+    ./risedev slt -p 4566 -d dev './e2e_test/path/to/file.slt'
+
+    # run all tests under a directory (including subdirectories)
+    ./risedev slt -p 4566 -d dev './e2e_test/path/to/directory/**/*.slt'
+    ```
+  </Step>
+  <Step title="Clean up after tests">
+    After running e2e tests, stop the cluster and clean up local data:
+
+    ```bash
+    ./risedev k           # shortcut for ./risedev kill
+    ./risedev clean-data
+    ```
+
+    <Warning>
+      RisingWave's codebase changes frequently and persistent data may become undecodable. If you see unexpected decode errors, run `./risedev clean-data` before restarting.
+    </Warning>
+  </Step>
+</Steps>
+
+## Fuzzing tests
+
+### SqlSmith
+
+SqlSmith supports both end-to-end and frontend fuzzing. It generates random SQL queries to find crashes and incorrect results.
+
+Currently SqlSmith supports e2e and frontend fuzzing. Refer to the [SqlSmith README](https://github.com/risingwavelabs/risingwave/blob/main/src/tests/sqlsmith/README.md) for instructions on running it locally.
+
+## DocSlt tests
+
+DocSlt allows you to write SQL examples in sqllogictest syntax directly in Rust doc comments. After adding or modifying SQL examples in doc comments, regenerate and run the corresponding e2e tests:
+
+```bash
+# generate e2e tests from doc comments for all default packages
+./risedev docslt
+
+# or, generate only for a specific modified package
+./risedev docslt -p risingwave_expr
+```
+
+Then run the generated tests:
+
+```bash
+# run all generated e2e tests
+./risedev slt-generated -p 4566 -d dev
+
+# or, run only the tests for a specific package
+./risedev slt -p 4566 -d dev './e2e_test/generated/docslt/risingwave_expr/**/*.slt'
+```
+
+DocSlt tests are also run in CI. See [#5117](https://github.com/risingwavelabs/risingwave/issues/5117) for the original design.
+
+## Deterministic simulation tests
+
+Deterministic simulation is a technique for efficiently finding and reliably reproducing bugs in distributed systems. RisingWave uses [madsim](https://github.com/madsim-rs/madsim) to run tests under a controlled, reproducible simulation.
+
+**Background reading:**
+- [Talk: Deterministic Simulation](https://www.youtube.com/watch?v=4fFDFbi3toc)
+- [Blog: Deterministic Simulation: A New Era of Distributed System Testing (Part 1)](https://www.risingwave.com/blog/deterministic-simulation-a-new-era-of-distributed-system-testing/)
+- [Blog: Applying Deterministic Simulation: The RisingWave Story (Part 2)](https://www.risingwave.com/blog/applying-deterministic-simulation-the-risingwave-story-part-2-of-2/)
+
+### Running simulation tests
+
+Run normal unit tests in deterministic simulation mode:
+
+```bash
+./risedev stest
+```
+
+Run end-to-end tests in deterministic simulation mode:
+
+```bash
+./risedev sslt -- './e2e_test/path/to/directory/**/*.slt'
+```
+
+### Reproducing failures
+
+When a test panics, the simulator prints the random seed used for that run:
+
+```text
+thread '<unnamed>' panicked at '...',
+note: run with `MADSIM_TEST_SEED=1` environment variable to reproduce this error
+```
+
+Reproduce the failure deterministically by passing the same seed:
+
+```bash
+MADSIM_TEST_SEED=1 RUST_LOG=info ./risedev sslt -- './e2e_test/path/to/directory/**/*.slt'
+```
+
+### Advanced simulation options
+
+```bash
+# run 100 times with different seeds to test reliability
+# build in release mode for faster execution
+MADSIM_TEST_NUM=100 ./risedev sslt --release -- './e2e_test/path/to/directory/**/*.slt'
+
+# configure the number of compute nodes (default: 2fe+3cn)
+./risedev sslt -- --compute-nodes 2 './e2e_test/path/to/directory/**/*.slt'
+
+# inject failures to test fault recovery
+./risedev sslt -- --kill-meta --etcd-timeout-rate=0.01 './e2e_test/path/to/directory/**/*.slt'
+
+# see all available options
+./risedev sslt -- --help
+```
+
+### Simulation integration tests
+
+`src/tests/simulation` contains integration tests designed specifically for deterministic simulation mode. These tests give fine-grained control over the cluster and execution environment to cover complex scenarios that are difficult to reproduce in normal environments.
+
+Run a simulation integration test by name:
+
+```bash
+./risedev sit-test <test_name>
+```
+
+If CI reports a failure with a `MADSIM_TEST_SEED` in the backtrace output, reproduce it locally:
+
+```bash
+MADSIM_TEST_SEED=4 ./risedev sit-test test_backfill_with_upstream_and_snapshot_read
+```
+
+Deterministic simulation tests are also run in CI. See the [CI script](https://github.com/risingwavelabs/risingwave/blob/main/ci/scripts/deterministic-e2e-test.sh) for details.
+
+## Backwards compatibility tests
+
+This test suite verifies backwards compatibility between the earliest and latest minor versions of RisingWave — for example, between 1.0.0 and 1.1.0.
+
+Run the test locally:
+
+```bash
+./risedev backwards-compat-test
+```
+
+In CI, trigger the test by adding the label `ci/run-backwards-compat-tests` to your pull request on the `main` branch.

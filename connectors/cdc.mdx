@@ -1,0 +1,528 @@
+---
+title: 'Change Data Capture (CDC)'
+description: 'Ingest database change events into RisingWave using native CDC connectors or Debezium-based pipelines.'
+keywords: ['cdc', 'debezium', 'postgres', 'mysql', 'mongodb', 'sql server', 'binlog', 'replication']
+---
+
+Change Data Capture (CDC) captures row-level changes (inserts, updates, and deletes) from a database's replication log and delivers them as a stream of events. RisingWave supports two CDC approaches:
+
+<CardGroup cols={2}>
+  <Card title="Direct CDC connectors" icon="bolt">
+    RisingWave connects directly to the upstream database's replication mechanism. No external tools required.
+    Supported for: **PostgreSQL**, **MySQL**, **MongoDB**, **SQL Server**.
+  </Card>
+  <Card title="Debezium via Kafka" icon="rotate">
+    Debezium reads the database log and publishes change events to Kafka. RisingWave consumes Kafka topics in `FORMAT DEBEZIUM`.
+    Supported for: all databases with a Debezium connector.
+  </Card>
+</CardGroup>
+
+---
+
+## PostgreSQL CDC
+
+### Option 1: Direct CDC connector (recommended)
+
+The `postgres-cdc` connector connects directly to PostgreSQL's logical replication protocol. Each source table requires a dedicated replication slot.
+
+#### Prerequisites
+
+<Steps>
+  <Step title="Enable logical replication">
+    In `postgresql.conf`, set:
+
+    ```ini
+    wal_level = logical
+    ```
+
+    Then restart the PostgreSQL server.
+  </Step>
+  <Step title="Grant replication privileges">
+    ```sql
+    -- Grant the user replication access
+    ALTER ROLE myuser REPLICATION LOGIN;
+
+    -- Grant SELECT on the tables to be replicated
+    GRANT SELECT ON TABLE public.orders TO myuser;
+    ```
+  </Step>
+  <Step title="Set replica identity">
+    Without FULL replica identity, UPDATE and DELETE events will not include the full previous row:
+
+    ```sql
+    ALTER TABLE public.orders REPLICA IDENTITY FULL;
+    ```
+  </Step>
+</Steps>
+
+#### CREATE TABLE with postgres-cdc connector
+
+```sql
+CREATE SECRET postgres_pwd WITH (backend = 'meta') AS '123456';
+
+CREATE TABLE person (
+    id            INT,
+    name          VARCHAR,
+    email_address VARCHAR,
+    credit_card   VARCHAR,
+    city          VARCHAR,
+    PRIMARY KEY (id)
+)
+WITH (
+    connector     = 'postgres-cdc',
+    hostname      = 'postgres',
+    port          = '5432',
+    username      = 'myuser',
+    password      = SECRET postgres_pwd,
+    database.name = 'mydb',
+    schema.name   = 'public',
+    table.name    = 'person',
+    slot.name     = 'person_slot'
+);
+```
+
+#### WITH options reference
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | Must be `'postgres-cdc'` |
+| `hostname` | Yes | PostgreSQL host |
+| `port` | Yes | PostgreSQL port (usually `5432`) |
+| `username` | Yes | User with `REPLICATION` privilege |
+| `password` | Yes | Password (can reference a secret) |
+| `database.name` | Yes | Database to replicate from |
+| `table.name` | Yes | Table to replicate |
+| `slot.name` | Yes | Replication slot name (unique per table) |
+| `schema.name` | No | Schema containing the table (default: `public`) |
+
+#### Reading multiple tables from one PostgreSQL database
+
+Use a shared source to reduce the number of replication connections:
+
+```sql
+CREATE SECRET postgres_pwd WITH (backend = 'meta') AS '123456';
+
+-- This shared source handles one WAL connection for all tables below
+CREATE TABLE orders_rw (
+    O_ORDERKEY    BIGINT,
+    O_CUSTKEY     BIGINT,
+    O_ORDERSTATUS VARCHAR,
+    O_TOTALPRICE  DECIMAL,
+    O_ORDERDATE   DATE,
+    O_CLERK       VARCHAR,
+    PRIMARY KEY (O_ORDERKEY)
+)
+WITH (
+    connector     = 'postgres-cdc',
+    hostname      = 'postgres',
+    port          = '5432',
+    username      = 'myuser',
+    password      = SECRET postgres_pwd,
+    database.name = 'mydb',
+    schema.name   = 'public',
+    table.name    = 'orders',
+    slot.name     = 'orders_slot'
+);
+```
+
+---
+
+### Option 2: Debezium via Kafka
+
+Deploy Debezium to publish PostgreSQL change events to Kafka, then consume them in RisingWave with `FORMAT DEBEZIUM ENCODE AVRO`.
+
+#### Debezium PostgreSQL connector configuration
+
+```json
+{
+  "name": "pg-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "myuser",
+    "database.password": "123456",
+    "database.dbname": "mydb",
+    "database.server.name": "pg",
+    "plugin.name": "pgoutput",
+    "slot.name": "debezium_slot",
+    "table.include.list": "public.orders",
+    "key.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "value.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "key.converter.schema.registry.url": "http://schema-registry:8081",
+    "value.converter.schema.registry.url": "http://schema-registry:8081"
+  }
+}
+```
+
+#### CREATE TABLE consuming Debezium Avro events
+
+```sql
+CREATE TABLE orders (PRIMARY KEY (order_id))
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'pg.public.orders',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM ENCODE AVRO (
+    schema.registry = 'http://message_queue:8081'
+);
+```
+
+Debezium topics follow the naming pattern `{server_name}.{schema}.{table}`. For the configuration above, the orders table publishes to `pg.public.orders`.
+
+#### Full example with multiple tables
+
+```sql
+-- orders table CDC
+CREATE TABLE orders (PRIMARY KEY (order_id))
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'pg.public.orders',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM ENCODE AVRO (
+    schema.registry = 'http://message_queue:8081'
+);
+
+-- all data types table CDC
+CREATE TABLE pg_all_data_types (PRIMARY KEY (id))
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'pg.public.pg_all_data_types',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM ENCODE AVRO (
+    schema.registry = 'http://message_queue:8081'
+);
+```
+
+---
+
+## MySQL CDC
+
+### Option 1: Direct CDC connector (recommended)
+
+The `mysql-cdc` connector reads directly from the MySQL binary log.
+
+#### Prerequisites
+
+<Steps>
+  <Step title="Enable binary logging">
+    In `my.cnf`:
+
+    ```ini
+    [mysqld]
+    log_bin           = mysql-bin
+    binlog_format     = ROW
+    binlog_row_image  = FULL
+    server-id         = 1
+    ```
+
+    Restart MySQL after making these changes.
+  </Step>
+  <Step title="Grant required privileges">
+    ```sql
+    GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT
+        ON *.* TO 'myuser'@'%';
+    FLUSH PRIVILEGES;
+    ```
+  </Step>
+</Steps>
+
+#### Shared source pattern
+
+The recommended way to replicate multiple tables from a single MySQL database is to create a shared source once, then attach individual tables to it:
+
+```sql
+CREATE SECRET mysql_pwd WITH (backend = 'meta') AS '123456';
+
+-- One shared CDC connection for the entire database
+CREATE SOURCE mysql_mydb WITH (
+    connector     = 'mysql-cdc',
+    hostname      = 'mysql',
+    port          = '3306',
+    username      = 'root',
+    password      = SECRET mysql_pwd,
+    database.name = 'mydb',
+    server.id     = '2'
+);
+
+-- Attach a table to the shared source
+CREATE TABLE lineitem_rw (
+    L_ORDERKEY     BIGINT,
+    L_PARTKEY      BIGINT,
+    L_SUPPKEY      BIGINT,
+    L_LINENUMBER   BIGINT,
+    L_QUANTITY     DECIMAL,
+    L_EXTENDEDPRICE DECIMAL,
+    L_DISCOUNT     DECIMAL,
+    L_TAX          DECIMAL,
+    L_RETURNFLAG   VARCHAR,
+    L_LINESTATUS   VARCHAR,
+    L_SHIPDATE     DATE,
+    L_COMMITDATE   DATE,
+    L_RECEIPTDATE  DATE,
+    L_SHIPINSTRUCT VARCHAR,
+    L_SHIPMODE     VARCHAR,
+    L_COMMENT      VARCHAR,
+    PRIMARY KEY (L_ORDERKEY, L_LINENUMBER)
+)
+FROM mysql_mydb TABLE 'mydb.lineitem';
+```
+
+#### WITH options reference
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | Must be `'mysql-cdc'` |
+| `hostname` | Yes | MySQL host |
+| `port` | Yes | MySQL port (usually `3306`) |
+| `username` | Yes | MySQL user |
+| `password` | Yes | Password (can reference a secret) |
+| `database.name` | Yes | Database to replicate from |
+| `server.id` | Yes | Unique numeric server ID for this consumer |
+| `table.name` | No | Specific table to replicate (omit when using shared source) |
+
+---
+
+### Option 2: Debezium via Kafka
+
+Deploy the Debezium MySQL connector to publish events to Kafka:
+
+```json
+{
+  "name": "mysql-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.mysql.MySqlConnector",
+    "database.hostname": "mysql",
+    "database.port": "3306",
+    "database.user": "root",
+    "database.password": "123456",
+    "database.server.id": "1",
+    "database.server.name": "mysql",
+    "database.include.list": "mydb",
+    "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",
+    "schema.history.internal.kafka.topic": "schema-changes.mysql",
+    "key.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "value.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "key.converter.schema.registry.url": "http://schema-registry:8081",
+    "value.converter.schema.registry.url": "http://schema-registry:8081"
+  }
+}
+```
+
+Consume from RisingWave (Debezium topics follow `{server_name}.{db}.{table}`):
+
+```sql
+CREATE TABLE orders (PRIMARY KEY (order_id))
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'mysql.mydb.orders',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM ENCODE AVRO (
+    schema.registry = 'http://message_queue:8081'
+);
+```
+
+---
+
+## MongoDB CDC
+
+### Direct CDC connector
+
+The `mongodb-cdc` connector reads from the MongoDB change stream (requires a replica set).
+
+```sql
+CREATE TABLE users (
+    _id     JSONB PRIMARY KEY,
+    payload JSONB
+)
+WITH (
+    connector      = 'mongodb-cdc',
+    mongodb.url    = 'mongodb://mongodb:27017/?replicaSet=rs0',
+    collection.name = 'random_data.*'
+);
+```
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `connector` | Yes | Must be `'mongodb-cdc'` |
+| `mongodb.url` | Yes | MongoDB connection URL, must include `replicaSet` parameter |
+| `collection.name` | Yes | Collection to watch. Use `db.*` to watch all collections in a database |
+
+<Note>
+MongoDB CDC requires a MongoDB replica set. A single standalone `mongod` instance does not support change streams.
+</Note>
+
+### Debezium via Kafka
+
+For the Debezium approach, change events use `FORMAT DEBEZIUM_MONGO ENCODE JSON`:
+
+```sql
+CREATE TABLE users (
+    _id     JSONB PRIMARY KEY,
+    payload JSONB
+)
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'dbserver1.random_data.users',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM_MONGO ENCODE JSON;
+```
+
+---
+
+## SQL Server CDC
+
+Consume SQL Server change events published by Debezium to Kafka:
+
+#### Prerequisites
+
+Enable CDC on the SQL Server database and target tables:
+
+```sql
+-- Enable CDC on the database
+EXEC sys.sp_cdc_enable_db;
+
+-- Enable CDC on a specific table
+EXEC sys.sp_cdc_enable_table
+    @source_schema = N'dbo',
+    @source_name   = N'orders',
+    @role_name     = NULL;
+```
+
+#### CREATE TABLE from Debezium SQL Server events
+
+```sql
+CREATE TABLE orders (PRIMARY KEY (order_id))
+WITH (
+    connector              = 'kafka',
+    kafka.topic            = 'sqlserver.mydb.dbo.orders',
+    kafka.brokers          = 'message_queue:29092',
+    kafka.scan.startup.mode = 'earliest'
+)
+FORMAT DEBEZIUM ENCODE AVRO (
+    schema.registry = 'http://message_queue:8081'
+);
+```
+
+Debezium SQL Server topics follow the pattern `{server_name}.{db}.{schema}.{table}`.
+
+---
+
+## Building materialized views on CDC data
+
+Once CDC data is ingested as a RisingWave table, you can define materialized views on top of it. RisingWave maintains these views incrementally as upstream changes arrive.
+
+### Aggregation example
+
+```sql
+-- Count orders per product, updated in real time as orders change
+CREATE MATERIALIZED VIEW product_count AS
+SELECT
+    product_id,
+    COUNT(*) AS order_count
+FROM orders
+GROUP BY product_id;
+```
+
+### Join example
+
+```sql
+-- Join two CDC tables to enrich order data
+CREATE MATERIALIZED VIEW enriched_orders AS
+SELECT
+    o.order_id,
+    o.customer_name,
+    o.price,
+    p.product_name
+FROM orders o
+JOIN products p ON o.product_id = p.product_id;
+```
+
+### Filtering and windowing
+
+```sql
+-- Sliding window: orders in the last 1 hour
+CREATE MATERIALIZED VIEW recent_orders AS
+SELECT
+    product_id,
+    SUM(price) AS revenue_last_hour
+FROM orders
+WHERE order_date > NOW() - INTERVAL '1 hour'
+GROUP BY product_id;
+```
+
+### Using CDC data as a dimension table
+
+```sql
+-- Create a CDC source for the product catalog
+CREATE TABLE products (
+    product_id   INT PRIMARY KEY,
+    product_name VARCHAR,
+    category     VARCHAR
+)
+WITH (
+    connector     = 'postgres-cdc',
+    hostname      = 'postgres',
+    port          = '5432',
+    username      = 'myuser',
+    password      = '123456',
+    database.name = 'catalog',
+    table.name    = 'products',
+    slot.name     = 'products_slot'
+);
+
+-- Join event stream with CDC dimension table
+CREATE MATERIALIZED VIEW order_details AS
+SELECT
+    o.order_id,
+    o.price,
+    p.product_name,
+    p.category
+FROM orders o
+JOIN products p ON o.product_id = p.product_id;
+```
+
+<Tip>
+CDC tables in RisingWave behave as exactly-once sources. Updates to the upstream database rows are reflected atomically in materialized views — no duplicates or missing updates.
+</Tip>
+
+---
+
+## Secrets management
+
+Passwords and tokens can be stored as secrets instead of embedding them in plaintext WITH clauses:
+
+```sql
+-- Create a secret (stored encrypted in RisingWave's meta store)
+CREATE SECRET postgres_pwd WITH (backend = 'meta') AS 'my-secret-password';
+
+-- Reference the secret in a CDC source
+CREATE TABLE orders (
+    order_id INT PRIMARY KEY,
+    amount   DECIMAL
+)
+WITH (
+    connector     = 'postgres-cdc',
+    hostname      = 'postgres',
+    port          = '5432',
+    username      = 'myuser',
+    password      = SECRET postgres_pwd,
+    database.name = 'mydb',
+    table.name    = 'orders',
+    slot.name     = 'orders_slot'
+);
+```
+
+<Warning>
+Dropping a secret that is referenced by a CDC source will fail with a permission error. Drop or alter the dependent sources first.
+</Warning>

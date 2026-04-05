@@ -1,0 +1,429 @@
+---
+title: Deploy on Kubernetes
+description: Run RisingWave on Kubernetes using Helm or the RisingWave Operator.
+---
+
+Kubernetes is the recommended platform for production RisingWave deployments. It provides fault tolerance, horizontal scaling, and integration with cloud-managed storage such as Amazon S3.
+
+<Tip>
+**Easiest path to production:** [RisingWave Cloud](https://cloud.risingwave.com) is a fully managed service that handles cluster provisioning, upgrades, scaling, and backups. It is the fastest way to run RisingWave in production without managing Kubernetes yourself.
+</Tip>
+
+## Prerequisites
+
+- A running Kubernetes cluster (1.24+)
+- `kubectl` configured to point at your cluster
+- `helm` v3.8+ installed locally
+- An S3-compatible object storage bucket (S3, GCS, Azure Blob) with read/write credentials
+- Sufficient node capacity — see [Resource requirements](#resource-requirements) below
+
+## Option 1: Deploy with Helm
+
+The official RisingWave Helm chart is the quickest way to get a cluster running on Kubernetes.
+
+<Steps>
+
+### Add the Helm repository
+
+```bash
+helm repo add risingwavelabs https://risingwavelabs.github.io/helm-charts
+helm repo update
+```
+
+### Create a namespace
+
+```bash
+kubectl create namespace risingwave
+```
+
+### Create a values file
+
+Save the following as `values.yaml` and edit the S3 settings to match your environment:
+
+```yaml
+# values.yaml
+image:
+  repository: risingwavelabs/risingwave
+  tag: v2.7.1
+
+metaStore:
+  # Use etcd for meta storage in production
+  etcd:
+    enabled: true
+
+stateStore:
+  # S3 is recommended for production
+  s3:
+    enabled: true
+    bucket: your-risingwave-bucket
+    region: us-east-1
+    # Credentials — use an IAM role or a Kubernetes Secret instead of plain text
+    credentials:
+      accessKey: YOUR_ACCESS_KEY
+      secretKey: YOUR_SECRET_KEY
+
+computeNode:
+  replicas: 1
+  resources:
+    limits:
+      cpu: "8"
+      memory: 32Gi
+    requests:
+      cpu: "4"
+      memory: 16Gi
+
+frontendNode:
+  replicas: 1
+  resources:
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+metaNode:
+  replicas: 1
+  resources:
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+compactorNode:
+  replicas: 1
+  resources:
+    limits:
+      cpu: "4"
+      memory: 8Gi
+```
+
+### Install the chart
+
+```bash
+helm install risingwave risingwavelabs/risingwave \
+  --namespace risingwave \
+  --values values.yaml
+```
+
+### Check rollout status
+
+```bash
+kubectl rollout status deployment/risingwave-frontend-node -n risingwave
+kubectl get pods -n risingwave
+```
+
+</Steps>
+
+## Option 2: Deploy with the RisingWave Operator
+
+The [RisingWave Kubernetes Operator](https://github.com/risingwavelabs/risingwave-operator) manages the full lifecycle of a RisingWave cluster through a custom `RisingWave` CRD.
+
+<Steps>
+
+### Install cert-manager (operator dependency)
+
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
+kubectl wait --for=condition=available deployment --all -n cert-manager --timeout=120s
+```
+
+### Install the operator
+
+```bash
+kubectl apply -f https://github.com/risingwavelabs/risingwave-operator/releases/latest/download/risingwave-operator.yaml
+```
+
+### Create a Secret for S3 credentials
+
+```bash
+kubectl create secret generic risingwave-s3-credentials \
+  --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
+  --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
+  -n risingwave
+```
+
+### Apply a RisingWave manifest
+
+```yaml
+# risingwave-cluster.yaml
+apiVersion: risingwave.risingwavelabs.com/v1alpha1
+kind: RisingWave
+metadata:
+  name: risingwave-sample
+  namespace: risingwave
+spec:
+  image: risingwavelabs/risingwave:v2.7.1
+
+  metaStore:
+    etcd:
+      endpoint: etcd:2388
+
+  stateStore:
+    s3:
+      bucket: your-risingwave-bucket
+      region: us-east-1
+      credentials:
+        secretName: risingwave-s3-credentials
+        accessKeyRef: AWS_ACCESS_KEY_ID
+        secretKeyRef: AWS_SECRET_ACCESS_KEY
+
+  components:
+    meta:
+      nodeGroups:
+        - replicas: 1
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi
+
+    compute:
+      nodeGroups:
+        - replicas: 1
+          resources:
+            limits:
+              cpu: "8"
+              memory: 32Gi
+
+    frontend:
+      nodeGroups:
+        - replicas: 1
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi
+
+    compactor:
+      nodeGroups:
+        - replicas: 1
+          resources:
+            limits:
+              cpu: "4"
+              memory: 8Gi
+```
+
+```bash
+kubectl apply -f risingwave-cluster.yaml
+```
+
+### Wait for the cluster to be ready
+
+```bash
+kubectl wait risingwave/risingwave-sample \
+  --for=condition=Running \
+  --timeout=180s \
+  -n risingwave
+```
+
+</Steps>
+
+## Scaling compute nodes
+
+Compute nodes handle both streaming computation and batch query serving. Scale them horizontally by increasing the replica count.
+
+**With Helm:**
+
+```bash
+helm upgrade risingwave risingwavelabs/risingwave \
+  --namespace risingwave \
+  --reuse-values \
+  --set computeNode.replicas=3
+```
+
+**With the Operator:**
+
+```bash
+kubectl patch risingwave risingwave-sample \
+  -n risingwave \
+  --type=merge \
+  --patch '{"spec":{"components":{"compute":{"nodeGroups":[{"replicas":3}]}}}}'
+```
+
+**With kubectl scale (Helm-deployed Deployment):**
+
+```bash
+kubectl scale deployment risingwave-compute-node \
+  --replicas=3 \
+  -n risingwave
+```
+
+<Note>
+RisingWave automatically rebalances streaming jobs across compute nodes when the replica count changes. Existing queries continue running during scaling without manual intervention.
+</Note>
+
+## Persistent storage configuration
+
+S3 is the recommended state store for production deployments. All RisingWave nodes are stateless except for the object store, so node restarts and replacements do not cause data loss.
+
+### Amazon S3
+
+Pass credentials as environment variables through a Kubernetes Secret:
+
+```yaml
+stateStore:
+  s3:
+    enabled: true
+    bucket: risingwave-prod-bucket
+    region: us-east-1
+    credentials:
+      secretName: risingwave-s3-credentials
+      accessKeyRef: AWS_ACCESS_KEY_ID
+      secretKeyRef: AWS_SECRET_ACCESS_KEY
+```
+
+The meta node stores the state store URL internally as:
+
+```text
+hummock+s3://<bucket-name>
+```
+
+### Google Cloud Storage
+
+```yaml
+stateStore:
+  gcs:
+    enabled: true
+    bucket: risingwave-prod-bucket
+    credentials:
+      secretName: risingwave-gcs-credentials
+      serviceAccountCredentialsRef: GOOGLE_APPLICATION_CREDENTIALS
+```
+
+### Azure Blob Storage
+
+```yaml
+stateStore:
+  azblob:
+    enabled: true
+    container: risingwave-prod-container
+    credentials:
+      secretName: risingwave-azblob-credentials
+      accountNameRef: AZBLOB_ACCOUNT_NAME
+      accountKeyRef: AZBLOB_ACCOUNT_KEY
+      endpointRef: AZBLOB_ENDPOINT
+```
+
+### etcd for metadata
+
+The meta node can use etcd or a PostgreSQL-compatible database for cluster metadata. For Kubernetes deployments, a dedicated etcd cluster is standard:
+
+```yaml
+metaStore:
+  etcd:
+    enabled: true
+    endpoint: etcd-headless.risingwave.svc.cluster.local:2388
+```
+
+## Accessing the cluster from outside Kubernetes
+
+The frontend node listens on port `4566` (PostgreSQL wire protocol). Expose it via a `LoadBalancer` service or an ingress.
+
+**LoadBalancer service:**
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: risingwave-frontend-external
+  namespace: risingwave
+spec:
+  type: LoadBalancer
+  selector:
+    app: risingwave
+    component: frontend
+  ports:
+    - name: sql
+      port: 4566
+      targetPort: 4566
+    - name: dashboard
+      port: 5691
+      targetPort: 5691
+```
+
+Once an external IP is assigned:
+
+```bash
+export FRONTEND_IP=$(kubectl get svc risingwave-frontend-external \
+  -n risingwave \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+
+psql -h "$FRONTEND_IP" -p 4566 -d dev -U root
+```
+
+**Port-forward for local access:**
+
+```bash
+kubectl port-forward svc/risingwave-frontend-node 4566:4566 -n risingwave
+psql -h localhost -p 4566 -d dev -U root
+```
+
+## Resource requirements
+
+The following minimums are required for a functional cluster. Production workloads will need significantly more CPU and memory depending on stream throughput and the number of materialized views.
+
+| Component | Min CPU | Min Memory | Notes |
+|---|---|---|---|
+| Meta node | 1 core | 2 GiB | Stores cluster metadata; not on the hot path for queries |
+| Compute node | 4 cores | 16 GiB | Runs streaming actors and batch queries; scale horizontally |
+| Frontend node | 1 core | 2 GiB | SQL parsing and query planning; can be scaled independently |
+| Compactor node | 2 cores | 4 GiB | Background SST compaction against object storage |
+| etcd | 2 cores | 4 GiB | Required for meta node high availability |
+
+<Warning>
+Memory limits must be set accurately. If the compute node is killed by the OOM killer, in-flight streaming tasks will pause until the node recovers. Set `resources.limits.memory` to a value that matches the `--total-memory-bytes` argument passed to the compute node process.
+</Warning>
+
+### Example resource limits (production)
+
+```yaml
+computeNode:
+  resources:
+    limits:
+      cpu: "16"
+      memory: 64Gi
+    requests:
+      cpu: "8"
+      memory: 32Gi
+
+frontendNode:
+  resources:
+    limits:
+      cpu: "4"
+      memory: 8Gi
+    requests:
+      cpu: "2"
+      memory: 4Gi
+
+metaNode:
+  resources:
+    limits:
+      cpu: "4"
+      memory: 8Gi
+    requests:
+      cpu: "2"
+      memory: 4Gi
+
+compactorNode:
+  resources:
+    limits:
+      cpu: "8"
+      memory: 16Gi
+    requests:
+      cpu: "4"
+      memory: 8Gi
+```
+
+## RisingWave Cloud
+
+[RisingWave Cloud](https://cloud.risingwave.com) is a fully managed version of RisingWave that removes the operational burden of running Kubernetes clusters, managing upgrades, and configuring object storage.
+
+<CardGroup cols={2}>
+  <Card title="Fully managed" icon="cloud">
+    Automatic provisioning, scaling, upgrades, and backups. No Kubernetes expertise required.
+  </Card>
+  <Card title="Production-ready storage" icon="database">
+    S3-backed state store with point-in-time recovery and automated retention management.
+  </Card>
+  <Card title="Integrated monitoring" icon="chart-line">
+    Built-in Grafana dashboards and alerting without any additional setup.
+  </Card>
+  <Card title="Enterprise support" icon="headset">
+    SLA-backed support and dedicated engineering assistance for production issues.
+  </Card>
+</CardGroup>

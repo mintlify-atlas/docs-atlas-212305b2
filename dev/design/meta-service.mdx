@@ -1,0 +1,175 @@
+---
+title: 'Meta service'
+description: 'Architecture and responsibilities of the RisingWave meta service: catalog management, cluster membership, DDL coordination, streaming job lifecycle, and checkpoint orchestration.'
+keywords: ['meta service', 'cluster manager', 'catalog', 'barrier manager', 'hummock manager', 'DDL', 'heartbeat', 'notification']
+---
+
+The meta service is the centralized coordinator for the RisingWave cluster. It manages metadata, schedules streaming jobs, coordinates checkpoints, and monitors cluster health. This page describes its responsibilities and internal sub-components.
+
+## Background
+
+RisingWave is designed so that the frontend and compute nodes are both horizontally scalable. They may share hosts or be deployed on isolated machines depending on the cluster size and resource isolation requirements. A typical deployment looks like this:
+
+```text
+┌─────────────────────────────────────────────────────┐
+│ Meta node (1 instance)                              │
+│  ClusterManager │ StreamManager │ CatalogManager    │
+│  BarrierManager │ HummockManager │ CompactionManager│
+└───────────────────────────┬─────────────────────────┘
+                            │ coordinates
+          ┌─────────────────┼──────────────────┐
+          ▼                 ▼                  ▼
+┌─────────────────┐ ┌───────────────┐ ┌──────────────────┐
+│ Frontend nodes  │ │ Compute nodes │ │ Compactor nodes  │
+│ (SQL planner,   │ │ (actor runtime│ │ (LSM compaction) │
+│  query scheduler│ │  + Hummock    │ │                  │
+│  + Hummock      │ │  client)      │ │                  │
+│  client)        │ │               │ │                  │
+└─────────────────┘ └───────────────┘ └──────────────────┘
+          │                 │                  │
+          └─────────────────▼──────────────────┘
+                    [S3 / Object Storage]
+```
+
+Components like metadata management, job scheduling, and monitoring are more appropriate for a centralized design because they require strong consistency (atomicity, read-after-write) and do not need to scale out.
+
+## Meta store
+
+The meta service uses **PostgreSQL** as its backing store for production deployments. Metadata entries are serialized with Protobuf as values; the key is the ID or version of each metadata entity.
+
+Metadata is treated as transactional data. The choice of PostgreSQL provides:
+- **Atomicity**: DDL operations that modify multiple metadata entries (e.g., creating a table + its fragments + its actors) complete atomically.
+- **Read-after-write consistency**: A node that writes a metadata update immediately observes its own write.
+- **Transaction support**: Complex DDL sequences are wrapped in transactions to prevent partial state.
+
+For local development and testing, SQLite is also supported as a lightweight alternative.
+
+## Sub-components
+
+The `MetaServer` is composed of the following sub-components, each managing a specific domain of metadata:
+
+<CardGroup cols={2}>
+  <Card title="ClusterManager" icon="server">
+    Tracks all registered worker nodes (compute, frontend, compactor). Handles heartbeat registration and expiration. Assigns worker slots for fragment scheduling.
+  </Card>
+  <Card title="CatalogManager" icon="table">
+    Stores and serves the database catalog: databases, schemas, tables, materialized views, sources, sinks, and their column definitions. Processes DDL statements.
+  </Card>
+  <Card title="StreamManager" icon="diagram-project">
+    Coordinates the lifecycle of streaming jobs: fragmentation, scheduling, scaling, and teardown. Manages `TableFragments` for every streaming job.
+  </Card>
+  <Card title="BarrierManager" icon="wave-square">
+    Drives the checkpoint algorithm. Periodically injects barriers, collects completion signals from all compute nodes, and triggers checkpoint commits in the Hummock manager.
+  </Card>
+  <Card title="HummockManager" icon="database">
+    Manages the LSM version (the global SST file list), epoch lifecycle, snapshot pinning, version pinning, and vacuum scheduling. The single source of truth for Hummock storage state.
+  </Card>
+  <Card title="CompactionManager" icon="compress">
+    Schedules compaction jobs on compactor nodes. Tracks ongoing compaction tasks and applies version updates when compaction completes.
+  </Card>
+</CardGroup>
+
+## Catalog management and DDL processing
+
+The **CatalogManager** stores the definitions of all database objects. The catalog entries include:
+
+| Entry type | Contents |
+|---|---|
+| Database & Schema | Namespace hierarchy, analogous to PostgreSQL databases and schemas. |
+| Table | Column definitions, primary key, internal row-id column, and table options. |
+| Materialized view | Column definitions, primary key derived from query, and the stream plan reference. |
+| Source | External data source definition: connector type, schema, connection properties. |
+| Sink | External sink definition and connection properties. |
+| Index | Index definitions on tables or MVs. |
+
+### DDL flow
+
+When a user executes a DDL statement such as `CREATE TABLE` or `CREATE MATERIALIZED VIEW`:
+
+<Steps>
+  <Step title="Frontend sends RPC to meta node">
+    The frontend node parses and plans the DDL, then sends a DDL RPC (e.g., `CreateTable`, `CreateMaterializedView`) to the meta service. The frontend blocks and waits for the meta service to complete the operation.
+  </Step>
+  <Step title="Meta service processes the DDL">
+    For `CREATE TABLE`: the `CatalogManager` writes the table definition to the meta store and allocates internal table IDs.
+
+    For `CREATE MATERIALIZED VIEW`: the `StreamManager` takes the stream plan from the frontend, runs it through the stream fragmenter to produce fragments, schedules the fragments on compute nodes via `BuildActorInfo` RPCs, and instructs compute nodes to start the actors. The `CatalogManager` then registers the MV in the catalog.
+  </Step>
+  <Step title="Updated catalog broadcast to all nodes">
+    After the meta store is updated, the meta service pushes the catalog change to all subscribed nodes via the `NotificationService` (see push-based distribution below). The frontend waits until it receives acknowledgment that the new catalog version has taken effect.
+  </Step>
+</Steps>
+
+## Cluster membership and heartbeats
+
+The **ClusterManager** maintains the set of live worker nodes using a heartbeat mechanism:
+
+1. When a worker node (compute, frontend, or compactor) starts, it registers itself with the meta service and begins sending periodic heartbeat RPCs (`HeartbeatRequest`).
+2. The `ClusterManager` tracks the timestamp of the last received heartbeat for each node.
+3. If a heartbeat is not received within a configurable timeout, the `ClusterManager` marks the node as expired and triggers recovery procedures (for compute nodes whose actors are part of running streaming jobs).
+
+```protobuf
+// proto/meta.proto
+message HeartbeatRequest {
+  uint32 node_id = 1;
+  // Extra information from the worker, e.g., memory usage.
+  repeated extra_info = 2;
+}
+```
+
+Worker nodes are assigned **worker slots** (analogous to CPU cores available for actor scheduling). The `ClusterManager` exposes the current worker slot assignments to the `StreamManager` for fragment scheduling decisions.
+
+## Push-based metadata distribution
+
+Metadata updates are distributed to all nodes using a **push** model rather than a pull model:
+
+```text
+Push model (current):
+  meta node writes update
+       │
+       ▼ NotificationService
+  meta node streams change to all subscribers
+       │
+       ▼ ObserverManager (on each frontend/compute node)
+  subscriber acknowledges receipt
+```
+
+This is implemented as `NotificationService` on the meta side and `ObserverManager` on frontend and compute nodes. Each `ObserverManager` registers with the meta service on startup and subscribes to the metadata categories it needs (catalog, Hummock versions, fragment assignments, etc.).
+
+When metadata changes (e.g., a new table is created, a new Hummock version is generated), the meta service streams the change to all subscribers and waits for acknowledgment before considering the operation complete.
+
+The push model provides simpler reasoning: after a DDL completes, all nodes are guaranteed to have the updated metadata. The trade-off is that the meta node must wait for all subscribers to acknowledge before returning.
+
+## Checkpoint coordination
+
+The **BarrierManager** is responsible for driving the checkpoint algorithm:
+
+<Steps>
+  <Step title="Periodic barrier injection">
+    Every `barrier_interval_ms`, the `BarrierManager` creates a new barrier (with a freshly generated epoch number and an optional `BarrierMutation`) and broadcasts it to all source actors.
+  </Step>
+  <Step title="Barrier tracking">
+    The `BarrierManager` tracks which barriers are in flight and which compute nodes have yet to acknowledge completion. It maintains a queue of pending barriers to ensure ordering.
+  </Step>
+  <Step title="Collecting completion signals">
+    As compute nodes finish processing each barrier (all local actors have forwarded it, and SSTs have been uploaded for checkpoint barriers), they send a completion signal back to the `BarrierManager`.
+  </Step>
+  <Step title="Committing the epoch">
+    Once all compute nodes have reported completion for a barrier, the `BarrierManager` instructs the `HummockManager` to commit the epoch. The `HummockManager` advances `max_committed_epoch` in the current version, making the epoch's data visible to batch queries.
+  </Step>
+</Steps>
+
+The `BarrierManager` also detects stalled or failed checkpoints. If a compute node does not respond within the expected timeout, the `BarrierManager` initiates the fault recovery procedure: halting barrier injection, identifying the last committed epoch, and triggering a global recovery.
+
+## HummockManager responsibilities
+
+The **HummockManager** is the single source of truth for the state of the Hummock LSM storage engine. It:
+
+- Maintains the current **version** (the complete list of all SST files organized by LSM level).
+- Tracks `max_committed_epoch`: the highest epoch whose data has been fully uploaded by all compute nodes.
+- Manages **snapshot pinning**: when a batch query starts, it pins the current epoch so that compaction cannot garbage-collect data the query needs. Currently, pinning is performed on the frontend side.
+- Manages **version pinning**: prevents SST files in a version from being vacuumed while any node still references that version.
+- Runs a **vacuum task**: periodically identifies versions with no active references and triggers physical deletion of their S3 files.
+- Assigns and monitors **compaction jobs** via the `CompactionManager`.
+
+Every LSM operation—adding new L0 SSTs from a checkpoint, or completing a compaction—produces a new version that the `HummockManager` distributes to all Hummock clients via the `NotificationService`.

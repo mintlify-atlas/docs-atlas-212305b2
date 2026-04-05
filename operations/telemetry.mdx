@@ -1,0 +1,90 @@
+---
+title: 'Telemetry'
+description: 'Understand what anonymous usage data RisingWave collects and how to opt out.'
+keywords: ['telemetry', 'privacy', 'opt-out', 'anonymous', 'usage statistics', 'scarf']
+---
+
+RisingWave collects two categories of anonymous, non-personally identifiable data to help the team understand how the software is deployed and used. Both categories can be disabled.
+
+## What is collected
+
+### Scarf package download analytics
+
+RisingWave uses [Scarf](https://scarf.sh/) to track anonymous installation statistics — specifically the RisingWave version and the OS platform of the host that downloaded the package. This data helps the team understand distribution adoption across deployment environments.
+
+Scarf reporting is controlled by the same `ENABLE_TELEMETRY` flag as usage statistics. It is additionally disabled automatically when running in a RisingWave Cloud (hosted) environment.
+
+The Scarf endpoint is `https://risingwave.gateway.scarf.sh/telemetry/<version>/<os-name>`.
+
+### Anonymous usage statistics
+
+RisingWave reports anonymous cluster usage data to `https://telemetry.risingwave.dev/api/v2/report` approximately every 6 hours. The payload includes:
+
+- A persistent, randomly generated **tracking ID** stored in the metastore (not linked to any user identity)
+- A per-session **session ID** that resets each time the meta node restarts
+- **System data**: total and used memory, OS name and version, and available CPU count
+- Node uptime
+- Cluster type (single-node, Docker Compose, Kubernetes)
+
+## What is NOT collected
+
+- SQL query text or query plans
+- Table names, column names, or schema definitions
+- Data stored in tables or materialized views
+- User credentials, IP addresses, or any personally identifiable information
+- Source or sink connection strings
+
+## How to opt out
+
+You can disable all telemetry — both Scarf analytics and usage reporting — through the environment variable or the configuration file.
+
+<Tabs>
+  <Tab title="Environment variable">
+    Set `ENABLE_TELEMETRY=false` in the environment of any RisingWave process before starting it.
+
+    ```bash
+    ENABLE_TELEMETRY=false risingwave standalone
+    ```
+
+    In Docker Compose, add it to the service environment:
+
+    ```yaml
+    services:
+      risingwave:
+        image: risingwavelabs/risingwave:latest
+        environment:
+          - ENABLE_TELEMETRY=false
+    ```
+
+    In Kubernetes, add it to the container's `env` section:
+
+    ```yaml
+    env:
+      - name: ENABLE_TELEMETRY
+        value: "false"
+    ```
+  </Tab>
+  <Tab title="Configuration file">
+    Set `telemetry_enabled = false` in the `[server]` section of the RisingWave configuration file (default: `risingwave.toml`):
+
+    ```toml
+    [server]
+    telemetry_enabled = false
+    ```
+
+    Pass the configuration file path when starting RisingWave:
+
+    ```bash
+    risingwave standalone --config-path /etc/risingwave/risingwave.toml
+    ```
+
+    <Note>
+    The environment variable `ENABLE_TELEMETRY` takes precedence over the configuration file setting. If the environment variable is present, the configuration file value is ignored.
+    </Note>
+  </Tab>
+</Tabs>
+
+## Privacy policy
+
+- **Scarf privacy policy**: [https://about.scarf.sh/privacy-policy](https://about.scarf.sh/privacy-policy)
+- **RisingWave user documentation on telemetry**: [https://docs.risingwave.com/operate/telemetry/](https://docs.risingwave.com/operate/telemetry/)

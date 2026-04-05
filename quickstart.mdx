@@ -1,80 +1,254 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Get a working streaming pipeline running in under 5 minutes."
 ---
 
-## Get started in three steps
+This guide walks you through installing RisingWave, connecting to it, and building a real streaming pipeline — from a source table through a materialized view to a live query.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- [psql](https://www.postgresql.org/docs/current/app-psql.html) client (PostgreSQL 14 or later)
+- For Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/) or Docker Engine
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Install and start RisingWave
 
-### Step 2: Deploy your changes
+<Tabs>
+  <Tab title="Standalone (recommended)">
+    The standalone binary bundles all RisingWave components into a single process. This is the fastest way to get started.
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    <Steps>
+      <Step title="Download and install">
+        Run the installer script:
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+        ```bash
+        curl -L https://risingwave.com/sh | sh
+        ```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+        The script downloads the latest binary and installs it to your system.
+      </Step>
 
-### Step 3: Go live
+      <Step title="Start RisingWave">
+        ```bash
+        risingwave
+        ```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+        RisingWave starts in standalone mode with in-memory state storage. You will see log output confirming the frontend is listening on port `4566`.
+      </Step>
+
+      <Step title="Connect with psql">
+        Open a new terminal and connect:
+
+        ```bash
+        psql -h localhost -p 4566 -d dev -U root
+        ```
+
+        You should see the `psql` prompt: `dev=>#`
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="Docker Compose">
+    The Docker Compose setup starts RisingWave alongside MinIO (S3-compatible object storage), PostgreSQL (for metadata), Prometheus, and Grafana.
+
+    <Steps>
+      <Step title="Clone the repository">
+        ```bash
+        git clone https://github.com/risingwavelabs/risingwave.git
+        cd risingwave/docker
+        ```
+      </Step>
+
+      <Step title="Start the cluster">
+        ```bash
+        docker compose up -d
+        ```
+
+        This starts the following services:
+        - `risingwave-standalone` on port `4566` (SQL interface) and `5690` (meta)
+        - `minio-0` on port `9301` (object storage)
+        - `postgres-0` on port `8432` (metadata backend)
+        - `prometheus-0` on port `9500`
+        - `grafana-0` on port `3001`
+
+        Wait for the health checks to pass — this usually takes about 10–15 seconds.
+      </Step>
+
+      <Step title="Connect with psql">
+        ```bash
+        psql -h localhost -p 4566 -d dev -U root
+        ```
+      </Step>
+    </Steps>
+
+    <Note>
+      The Docker Compose configuration uses `risingwavelabs/risingwave:v2.7.1` by default. Set the `RW_IMAGE` environment variable to override the image version.
+    </Note>
+  </Tab>
+</Tabs>
+
+## Build your first streaming pipeline
+
+With RisingWave running and psql connected, run the following SQL statements to build a complete streaming pipeline.
+
+<Steps>
+  <Step title="Create a source table">
+    Create a table to hold order events from an e-commerce system:
+
+    ```sql
+    CREATE TABLE order_events (
+        order_id    VARCHAR,
+        item_id     VARCHAR,
+        item_price  DOUBLE PRECISION,
+        event_timestamp TIMESTAMP
+    );
+    ```
+
+    In RisingWave, tables are append-optimized and can receive streaming inserts. Unlike a traditional database table, data written here is continuously available to downstream materialized views.
+  </Step>
+
+  <Step title="Insert some data">
+    Insert a batch of order events:
+
+    ```sql
+    INSERT INTO order_events (order_id, item_id, item_price, event_timestamp)
+    VALUES
+        ('58', '467', 8316.52, '2022-07-19 12:31:22'),
+        ('58', '809', 9532.93, '2022-07-19 12:31:22'),
+        ('58', '759', 1682.14, '2022-07-19 12:31:22'),
+        ('58', '19',  3378.81, '2022-07-19 12:31:22'),
+        ('62', '804', 5343.66, '2022-07-19 12:31:22'),
+        ('62', '218', 2443.69, '2022-07-19 12:31:22'),
+        ('62', '803', 2443.63, '2022-07-19 12:31:22'),
+        ('63', '74',  390.38,  '2022-07-19 12:31:22');
+
+    FLUSH;
+    ```
+
+    `FLUSH` ensures data is committed and available for downstream consumers before continuing.
+  </Step>
+
+  <Step title="Create a materialized view">
+    Define a materialized view that computes per-order totals and averages in real time:
+
+    ```sql
+    CREATE MATERIALIZED VIEW order_details AS
+    SELECT
+        order_id,
+        ROUND(SUM(item_price)::NUMERIC, 2) AS total_price,
+        ROUND(AVG(item_price)::NUMERIC, 2) AS avg_price
+    FROM
+        order_events
+    GROUP BY
+        order_id;
+    ```
+
+    RisingWave immediately begins maintaining this view. Any new rows inserted into `order_events` will be incrementally reflected here — no full recomputation.
+  </Step>
+
+  <Step title="Query the materialized view">
+    Query the live results:
+
+    ```sql
+    SELECT * FROM order_details;
+    ```
+
+    Expected output:
+
+    ```text
+     order_id | total_price | avg_price
+    ----------+-------------+-----------
+     58       |    22910.40 |   5727.60
+     62       |    10231.00 |   3410.33
+     63       |      390.38 |    390.38
+    (3 rows)
+    ```
+  </Step>
+
+  <Step title="Watch the view update in real time">
+    Insert a new order line for order `58` and re-query:
+
+    ```sql
+    INSERT INTO order_events VALUES ('58', '999', 500.00, NOW());
+    FLUSH;
+
+    SELECT * FROM order_details WHERE order_id = '58';
+    ```
+
+    The `total_price` for order `58` updates immediately — RisingWave processes the new row incrementally without recomputing the entire result set.
+  </Step>
+</Steps>
+
+## Connect to a Kafka source
+
+RisingWave can ingest directly from Kafka topics as a streaming source. Use `CREATE SOURCE` to define a persistent connection:
+
+```sql
+CREATE SOURCE user_activity (
+    action      VARCHAR,
+    user_id     INTEGER,
+    obj_id      INTEGER,
+    name        VARCHAR,
+    page_id     INTEGER,
+    age         INTEGER
+)
+WITH (
+    connector                   = 'kafka',
+    topic                       = 'user_activity_events',
+    properties.bootstrap.server = 'localhost:9092',
+    scan.startup.mode           = 'earliest'
+) FORMAT PLAIN ENCODE JSON;
+```
+
+Then create a materialized view over it:
+
+```sql
+CREATE MATERIALIZED VIEW active_users AS
+SELECT
+    user_id,
+    COUNT(*) AS action_count
+FROM user_activity
+GROUP BY user_id;
+```
+
+RisingWave continuously consumes the Kafka topic and incrementally maintains `active_users`. You can query it like any regular table.
+
+<Tip>
+  For Avro or Protobuf-encoded topics, change the `ENCODE` clause to `AVRO` or `PROTOBUF` respectively and provide a schema registry URL or schema file path.
+</Tip>
+
+If you want Kafka data to be persisted and directly writable (upserts), use `CREATE TABLE` with the Kafka connector instead:
+
+```sql
+CREATE TABLE orders_from_kafka (
+    order_id VARCHAR,
+    status   VARCHAR,
+    amount   DOUBLE PRECISION
+)
+WITH (
+    connector                   = 'kafka',
+    topic                       = 'orders',
+    properties.bootstrap.server = 'localhost:9092',
+    scan.startup.mode           = 'earliest'
+) FORMAT PLAIN ENCODE JSON;
+```
+
+<Note>
+  The Docker Compose setup includes a [Redpanda](https://redpanda.com/) instance (a Kafka-compatible broker) on port `9092` (`OUTSIDE`) and `29092` (`PLAINTEXT`). You can use it for local Kafka testing without a separate Kafka installation.
+</Note>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    Learn how Frontend, ComputeNode, Compactor, and MetaServer work together
+  </Card>
+  <Card title="Materialized views" icon="table" href="/concepts/materialized-views">
+    Understand incremental computation, chained views, and consistency guarantees
+  </Card>
+  <Card title="Source connectors" icon="plug" href="/connectors/sources">
+    Connect to Kafka, Kinesis, Pulsar, PostgreSQL CDC, MySQL CDC, and more
+  </Card>
+  <Card title="Deploy to production" icon="cloud" href="/deploy/docker-compose">
+    Run RisingWave in Docker Compose or Kubernetes for production workloads
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
